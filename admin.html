@@ -40,7 +40,9 @@
         // KONFIGURASI SUPABASE DATABASE
         const SUPABASE_URL = "https://bgfbzjqqdstidcpnxkgf.supabase.co";
         const SUPABASE_KEY = "sb_publishable_I4DllYsyJWuZLeezrivgdg_Z7qCiITQ";
-        const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+        
+        // PENCEGAHAN CRASH (Layar Putih): Pastikan script supabase berhasil dimuat sebelum membuat client
+        const supabase = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
 
         const api = {
             getAllData: async () => {
@@ -82,6 +84,9 @@
 
         const runGAS = async (method, ...args) => {
             try {
+                if (!supabase) {
+                    throw new Error("Sistem database terblokir oleh browser. Harap matikan ekstensi AdBlocker dan muat ulang halaman.");
+                }
                 return await api[method](...args);
             } catch (error) {
                 console.error("Supabase Error:", error);
