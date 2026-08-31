@@ -1,0 +1,932 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>AYO BERBAGI - Komunitas Berbagi</title>
+  
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
+  
+  <style>
+    body { font-family: 'Plus Jakarta Sans', sans-serif; background-color: #f8fafc; color: #1e293b; }
+    .glass-effect { background: rgba(255, 255, 255, 0.95); backdrop-filter: blur(12px); border-top: 1px solid rgba(255, 255, 255, 0.8); }
+    .animate-fade-in { animation: fadeIn 0.3s ease-out forwards; }
+    .animate-slide-up { animation: slideUp 0.4s cubic-bezier(0.16, 1, 0.3, 1) forwards; }
+    @keyframes fadeIn { from { opacity: 0; } to { opacity: 1; } }
+    @keyframes slideUp { from { transform: translateY(100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+    .custom-scroll::-webkit-scrollbar { width: 4px; }
+    .custom-scroll::-webkit-scrollbar-track { background: transparent; }
+    .custom-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-900 min-h-screen">
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect } = React;
+
+    // =======================================================================
+    // KONFIGURASI SUPABASE DATABASE
+    // =======================================================================
+    const SUPABASE_URL = "ISI_DENGAN_URL_SUPABASE_ANDA";
+    const SUPABASE_KEY = "ISI_DENGAN_ANON_KEY_SUPABASE_ANDA";
+    
+    // Inisialisasi Supabase
+    const supabase = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+
+    // =======================================================================
+    // FUNGSI PENGHUBUNG DATABASE (API LAYER)
+    // =======================================================================
+    const api = {
+        getAllData: async () => {
+            const [users, txs, wds, sets] = await Promise.all([
+                supabase.from('users').select('*').order('created_at', { ascending: true }),
+                supabase.from('transactions').select('*'),
+                supabase.from('withdrawals').select('*').order('created_at', { ascending: false }),
+                supabase.from('settings').select('*')
+            ]);
+            return { users: users.data || [], transactions: txs.data || [], withdrawals: wds.data || [], settings: sets.data || [] };
+        },
+        saveNewUser: async (userData) => {
+            const { error } = await supabase.from('users').insert([userData]);
+            if (error) throw error;
+            return { success: true };
+        },
+        updateUser: async (id, updateData) => {
+            const { error } = await supabase.from('users').update(updateData).eq('id', id);
+            if (error) throw error;
+            return { success: true };
+        },
+        saveNewWithdrawal: async (wdData) => {
+            const { error } = await supabase.from('withdrawals').insert([wdData]);
+            if (error) throw error;
+            return { success: true };
+        }
+    };
+
+    async function runGAS(functionName, ...args) {
+      if (SUPABASE_URL === "ISI_DENGAN_URL_SUPABASE_ANDA") {
+         alert("URL SUPABASE BELUM DIISI! Silakan masukkan URL di baris kode konfigurasi.");
+         return Promise.reject("Kunci API kosong");
+      }
+      try {
+        return await api[functionName](...args);
+      } catch (error) {
+        console.error("SUPABASE ERROR:", error);
+        throw error;
+      }
+    }
+
+    // =======================================================================
+    // KOMPONEN UTAMA APLIKASI
+    // =======================================================================
+    function App() {
+      const [view, setView] = useState('login');
+      const [activeTab, setActiveTab] = useState('beranda');
+      const [loading, setLoading] = useState(false);
+      const [user, setUser] = useState(null);
+      
+      const [adminSettings, setAdminSettings] = useState({});
+      const [appUrl, setAppUrl] = useState(''); 
+      const [officialUrl, setOfficialUrl] = useState('');
+      
+      const [toast, setToast] = useState(null);
+      const [isShareModalOpen, setIsShareModalOpen] = useState(false);
+      const [isWorkflowModalOpen, setIsWorkflowModalOpen] = useState(false);
+      const [isRefLocked, setIsRefLocked] = useState(false); 
+
+      const [loginForm, setLoginForm] = useState({ username: '', password: '' });
+      const [registerForm, setRegisterForm] = useState({ username: '', name: '', phone: '', password: '', ref_code: 'ADMIN' });
+      const [resetForm, setResetForm] = useState({ username: '', newPassword: '' });
+      const [withdrawForm, setWithdrawForm] = useState({ amount: '', bank_name: '', account_number: '', account_name: '' });
+      const [showPassword, setShowPassword] = useState(false);
+      
+      const [downlines, setDownlines] = useState([]);
+      const [wdHistory, setWdHistory] = useState([]);
+      const [syncTrigger, setSyncTrigger] = useState(0);
+
+      // FUNGSI BANTU MEMPROSES SETTING
+      const processSettings = (settingsData) => {
+          let settingsObj = {};
+          if (settingsData) {
+              settingsData.forEach(s => { settingsObj[s.key] = s.value; });
+              setAdminSettings(settingsObj);
+              if (settingsObj['app_official_url']) setOfficialUrl(settingsObj['app_official_url']);
+          }
+      };
+
+      // FUNGSI BANTU SINKRONISASI DATA
+      const fetchSyncData = async () => {
+         if (!user) return;
+         try {
+             const data = await runGAS('getAllData');
+             const users = data.users || [];
+             const updatedUser = users.find(u => String(u.id) === String(user.id));
+             if (updatedUser) setUser(updatedUser);
+
+             const myDownlines = users.filter(u => String(u.parent_id).toLowerCase() === String(user.ref_code).toLowerCase());
+             setDownlines(myDownlines);
+
+             const wds = data.withdrawals || [];
+             const myWds = wds.filter(w => String(w.user_id) === String(user.id));
+             setWdHistory(myWds.reverse()); 
+
+             if (data.settings) processSettings(data.settings);
+         } catch (e) { console.log("Silent sync error", e); }
+      };
+
+      // EFEK SAAT PERTAMA KALI DIBUKA
+      useEffect(() => {
+        // FUNGSI KHUSUS MENANGKAP KODE REFERRAL
+        const handleRefParam = (refParam) => {
+             if (refParam && refParam.length > 0) {
+                 const code = Array.isArray(refParam) ? refParam[0] : refParam;
+                 setRegisterForm(prev => ({ ...prev, ref_code: code }));
+                 setIsRefLocked(true); // Kunci agar user tidak bisa mengubah upline sembarangan
+                 setView('register');  // Paksa pindah ke halaman Pendaftaran
+             }
+        };
+
+        // Lapis 1: Coba ambil param dari URL Standar (Jika dibuka langsung tanpa Google Sites)
+        try {
+            const urlParams = new URLSearchParams(window.location.search);
+            const refParam = urlParams.get('ref');
+            if (refParam) { handleRefParam(refParam); return; }
+        } catch(e) {}
+
+        // Lapis 2: TRIK MENGINTIP URL GOOGLE SITES (document.referrer)
+        try {
+            if (document.referrer) {
+                const refUrl = new URL(document.referrer);
+                const refParam = refUrl.searchParams.get('ref');
+                if (refParam) { handleRefParam(refParam); return; }
+            }
+        } catch(e) {}
+
+        // Lapis 3: Fallback ke GAS API
+        try {
+          if (typeof google !== 'undefined' && google.script && google.script.url) {
+            google.script.url.getLocation(function(location) {
+               if(location.parameters && location.parameters.ref) {
+                   handleRefParam(location.parameters.ref);
+               }
+            });
+          }
+        } catch(e) {}
+
+        // Minta data dan URL Resmi dari Server
+        runGAS('getAllData').then(data => {
+            if (data && data.settings) processSettings(data.settings);
+            if (data && data.appUrl) setAppUrl(data.appUrl);
+        }).catch(err => console.log("Gagal memuat setting awal.", err));
+      }, []);
+
+      // EFEK PEMBARUAN DATA REAL-TIME
+      useEffect(() => {
+          if (user && syncTrigger > 0) {
+              fetchSyncData();
+          }
+      }, [syncTrigger, user]);
+
+      const showToast = (message, type = 'success') => {
+        setToast({ message, type });
+        setTimeout(() => setToast(null), 4000); 
+      };
+
+      const handleLogin = async (e) => {
+        e.preventDefault();
+        setLoading(true);
+        try {
+          const data = await runGAS('getAllData');
+          const users = data.users || [];
+          const foundUser = users.find(u => 
+            String(u.username).toLowerCase() === String(loginForm.username).toLowerCase() && 
+            String(u.password) === String(loginForm.password)
+          );
+
+          if (foundUser) {
+            setUser(foundUser);
+            const ts = String(foundUser.transfer_submitted).trim().toLowerCase();
+            const isTransferSubmitted = ts === 'true' || ts === '1' || ts === 'yes';
+            
+            if (String(foundUser.status).toUpperCase() === 'ACTIVE') {
+              setView('dashboard');
+              setSyncTrigger(prev => prev + 1); 
+            } else if (isTransferSubmitted) {
+              setView('waiting_approval');
+            } else {
+              setView('transfer');
+            }
+          } else {
+            showToast('Username atau Kata Sandi salah!', 'error');
+          }
+        } catch (error) { 
+            let errMsg = 'Gagal terhubung ke server.';
+            if(error && error.message) errMsg = error.message;
+            showToast('Error: ' + errMsg, 'error'); 
+        }
+        setLoading(false);
+      };
+
+      const handleRegister = async (e) => {
+        e.preventDefault();
+        setLoading(true);
+        try {
+          const data = await runGAS('getAllData');
+          const users = data.users || [];
+          const isExist = users.find(u => String(u.username).toLowerCase() === String(registerForm.username).toLowerCase());
+          
+          if (isExist) { showToast('Username sudah digunakan.', 'error'); setLoading(false); return; }
+
+          const uniqueCode = Math.floor(Math.random() * 900) + 100; // Generate angka 100-999
+          const transferAmount = 100000 + uniqueCode;
+          const newUserId = 'USER-' + new Date().getTime();
+          
+          const newUser = {
+            id: newUserId, username: registerForm.username, name: registerForm.name,
+            phone: registerForm.phone, password: registerForm.password,
+            ref_code: newUserId, parent_id: registerForm.ref_code || 'ADMIN',
+            status: 'PENDING', balance: 0, total_earnings: 0,
+            created_at: new Date().toISOString().replace('T', ' ').substring(0, 16),
+            transfer_amount: transferAmount, transfer_submitted: 'FALSE'
+          };
+
+          const response = await runGAS('saveNewUser', newUser);
+          if(response && response.success) {
+            setUser(newUser); setView('transfer'); 
+          } else { showToast('Pendaftaran ditolak sistem.', 'error'); }
+        } catch (error) { 
+            let errMsg = 'Gagal menyimpan pendaftaran.';
+            if(error && error.message) errMsg = error.message;
+            showToast('Error: ' + errMsg, 'error'); 
+        }
+        setLoading(false);
+      };
+
+      const handleResetPassword = async (e) => {
+        e.preventDefault();
+        setLoading(true);
+        try {
+          const data = await runGAS('getAllData');
+          const foundUser = (data.users || []).find(u => String(u.username).toLowerCase() === String(resetForm.username).toLowerCase());
+          if (foundUser) {
+            await runGAS('updateUser', foundUser.id, { password: resetForm.newPassword });
+            showToast('Sandi direset! Silakan login.', 'success');
+            setView('login'); setResetForm({ username: '', newPassword: '' });
+          } else { showToast('Username tidak ditemukan.', 'error'); }
+        } catch (error) { showToast('Gagal mereset sandi.', 'error'); }
+        setLoading(false);
+      };
+
+      const logout = () => {
+        setUser(null); setView('login');
+        setLoginForm({ username: '', password: '' }); setShowPassword(false);
+        setActiveTab('beranda');
+      };
+
+      const handleWithdraw = async (e) => {
+          e.preventDefault();
+          const wdAmount = Number(withdrawForm.amount);
+          if (wdAmount < 80000) { showToast('Minimal penarikan Rp 80.000', 'error'); return; }
+          if (wdAmount > Number(user.balance)) { showToast('Saldo tidak cukup!', 'error'); return; }
+          if (!withdrawForm.account_name) { showToast('Nama Pemilik wajib diisi!', 'error'); return; }
+          
+          setLoading(true);
+          try {
+              const newWd = {
+                  id: 'WD-' + Date.now(), user_id: user.id, user_name: user.name,
+                  amount: wdAmount, bank_name: withdrawForm.bank_name,
+                  account_number: withdrawForm.account_number, account_name: withdrawForm.account_name, 
+                  status: 'PENDING', created_at: new Date().toISOString().replace('T', ' ').substring(0, 16)
+              };
+              setUser(prev => ({...prev, balance: prev.balance - wdAmount}));
+              await runGAS('saveNewWithdrawal', newWd);
+              await runGAS('updateUser', user.id, { balance: Number(user.balance) - wdAmount });
+              showToast('Penarikan berhasil diajukan!');
+              setWithdrawForm({ amount: '', bank_name: '', account_number: '', account_name: '' });
+              setSyncTrigger(prev => prev + 1); 
+          } catch(err) { showToast('Gagal memproses penarikan', 'error'); fetchSyncData(); }
+          setLoading(false);
+      };
+
+      const Toast = () => {
+        if (!toast) return null;
+        return (
+          <div className={`fixed top-6 left-1/2 transform -translate-x-1/2 z-[100] px-6 py-3.5 rounded-full shadow-2xl flex items-center gap-3 text-white font-bold animate-fade-in max-w-[90%] whitespace-normal text-center leading-tight ${toast.type === 'error' ? 'bg-red-500' : 'bg-green-600'}`}>
+            <i className={`fas ${toast.type === 'error' ? 'fa-times-circle' : 'fa-check-circle'} text-lg shrink-0`}></i>
+            <span className="text-sm">{toast.message}</span>
+          </div>
+        );
+      };
+
+      const formatRupiah = (angka) => 'Rp ' + Number(angka || 0).toLocaleString('id-ID');
+
+      // FUNGSI I-FRAME BYPASS (Agar tombol di Google Sites bisa buka Tab Baru)
+      const openExternalLinkSafe = (url) => {
+        try {
+            const a = document.createElement('a');
+            a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; 
+            document.body.appendChild(a); a.click(); document.body.removeChild(a);
+            return;
+        } catch(e) {}
+        try { let win = window.open(url, '_blank', 'noopener,noreferrer'); if (win) return; } catch(e) {}
+        try { window.top.location.href = url; } catch (e) { showToast("Browser memblokir tautan.", "error"); }
+      };
+
+      // LOGIKA LINK REFERRAL OTOMATIS (Membaca Google Sites dari Setting Admin)
+      const baseRawUrl = officialUrl || appUrl || 'https://script.google.com/macros/s/.../exec';
+      const cleanUrl = baseRawUrl.split('?')[0]; 
+      const referralLink = `${cleanUrl}?ref=${user?.ref_code || 'ADMIN'}`;
+      
+      // PESAN WHATSAPP YANG DIPERBARUI SECARA PINTAR (Antisipasi iFrame Sandbox)
+      const shareText = `🚀 *AYO BERBAGI* - Komunitas Berbagi & Pasif Income!\n\nDapatkan komisi berkali-lipat dengan sistem donasi pintar kami.\n\n✅ Pendaftaran Mudah\n✅ Komisi Transparan\n✅ Potensi Penghasilan Tanpa Batas\n\nDaftar sekarang melalui link resmi:\n${referralLink}\n\n⚠️ *PENTING:*\nPastikan Anda memasukkan Kode Referral di bawah ini saat mengisi formulir pendaftaran (jika diminta):\n*${user?.ref_code || 'ADMIN'}*`;
+
+      const handleCopyLinkOnly = () => {
+        try {
+          const textToCopy = `Link Daftar: ${referralLink}\nKode Referral: ${user?.ref_code || 'ADMIN'}`;
+          const textArea = document.createElement("textarea"); textArea.value = textToCopy;
+          document.body.appendChild(textArea); textArea.select(); document.execCommand('copy'); textArea.remove();
+          showToast('Link & Kode berhasil disalin!', 'success');
+        } catch (err) { showToast('Gagal menyalin link.', 'error'); }
+      };
+
+      if (view === 'login' || view === 'register' || view === 'reset_password') {
+        return (
+          <div className="flex justify-center items-center min-h-screen p-4 py-10 relative bg-white">
+            <Toast />
+            <div className="w-full max-w-md bg-white p-8 rounded-[2rem] shadow-[0_10px_40px_rgba(0,0,0,0.04)] border border-slate-100">
+              <div className="text-center mb-8">
+                <div className="w-16 h-16 bg-green-50 rounded-full flex items-center justify-center mx-auto mb-4 border border-green-100">
+                  <i className="fas fa-hand-holding-heart text-3xl text-green-600"></i>
+                </div>
+                <h1 className="text-2xl font-black text-slate-900 mb-1 tracking-tight">AYO BERBAGI</h1>
+                <p className="text-slate-500 text-sm font-medium">
+                  {view === 'login' ? 'Portal Member Resmi' : view === 'register' ? 'Registrasi Akun Baru' : 'Reset Kata Sandi'}
+                </p>
+                {view === 'register' && isRefLocked && (
+                    <div className="mt-3 bg-blue-50 text-blue-700 text-xs px-3 py-1.5 rounded-full inline-flex items-center gap-2 font-bold">
+                        <i className="fas fa-link"></i> Anda diundang!
+                    </div>
+                )}
+              </div>
+
+              {view === 'login' && (
+                <form onSubmit={handleLogin} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Username</label>
+                    <input type="text" required className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all text-sm outline-none" placeholder="Masukkan username" value={loginForm.username} onChange={e => setLoginForm({...loginForm, username: e.target.value})} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Kata Sandi</label>
+                    <div className="relative">
+                      <input type={showPassword ? "text" : "password"} required className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl pr-12 focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all text-sm outline-none" placeholder="Masukkan kata sandi" value={loginForm.password} onChange={e => setLoginForm({...loginForm, password: e.target.value})} />
+                      <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-green-600 transition"><i className={`fas ${showPassword ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
+                    </div>
+                  </div>
+                  <button type="submit" disabled={loading} className="w-full bg-green-600 text-white font-bold py-4 rounded-2xl hover:bg-green-700 transition shadow-lg shadow-green-600/30 mt-4 active:scale-95 transform">
+                    {loading ? <i className="fas fa-spinner fa-spin mr-2"></i> : null}
+                    {loading ? 'Memeriksa...' : 'Masuk Portal'}
+                  </button>
+                </form>
+              )}
+
+              {view === 'register' && (
+                <form onSubmit={handleRegister} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Username</label>
+                    <input type="text" required pattern="^\S+$" title="Tanpa spasi" className="w-full px-5 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none" placeholder="Contoh: andisukses" value={registerForm.username} onChange={e => setRegisterForm({...registerForm, username: e.target.value.replace(/\s/g, '')})} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Nama Lengkap</label>
+                    <input type="text" required className="w-full px-5 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none" placeholder="Contoh: Andi Wijaya" value={registerForm.name} onChange={e => setRegisterForm({...registerForm, name: e.target.value})} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Nomor WA / HP</label>
+                    <input type="number" required className="w-full px-5 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none" placeholder="0812..." value={registerForm.phone} onChange={e => setRegisterForm({...registerForm, phone: e.target.value})} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Kode Referral (Wajib Isi)</label>
+                    <input type="text" required readOnly={isRefLocked} className={`w-full px-5 py-3 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none font-bold ${isRefLocked ? 'bg-slate-200 text-slate-500' : 'bg-green-50 text-green-700 border-green-300'}`} placeholder="Ketik USER-XXX dari pengundang Anda" value={registerForm.ref_code} onChange={e => setRegisterForm({...registerForm, ref_code: e.target.value})} />
+                    {!isRefLocked && <p className="text-[9px] text-red-500 mt-1 font-medium ml-1">*Silakan ketik manual/paste jika kosong.</p>}
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Buat Sandi</label>
+                    <div className="relative">
+                      <input type={showPassword ? "text" : "password"} required className="w-full px-5 py-3 bg-slate-50 border border-slate-200 rounded-xl pr-12 focus:ring-2 focus:ring-green-500 text-sm outline-none" placeholder="Minimal 6 karakter" value={registerForm.password} onChange={e => setRegisterForm({...registerForm, password: e.target.value})} />
+                      <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400"><i className={`fas ${showPassword ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
+                    </div>
+                  </div>
+                  <button type="submit" disabled={loading} className="w-full bg-green-600 text-white font-bold py-4 rounded-xl hover:bg-green-700 transition shadow-lg shadow-green-600/30 mt-4 active:scale-95 transform">
+                    {loading ? <i className="fas fa-spinner fa-spin mr-2"></i> : null}
+                    {loading ? 'Memproses...' : 'Daftar Sekarang'}
+                  </button>
+                </form>
+              )}
+
+              {view === 'reset_password' && (
+                 <form onSubmit={handleResetPassword} className="space-y-4">
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Username</label>
+                    <input type="text" required className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all text-sm outline-none" placeholder="Masukkan username" value={resetForm.username} onChange={e => setResetForm({...resetForm, username: e.target.value})} />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5 ml-1">Sandi Baru</label>
+                    <div className="relative">
+                      <input type={showPassword ? "text" : "password"} required className="w-full px-5 py-3.5 bg-slate-50 border border-slate-200 rounded-2xl pr-12 focus:ring-2 focus:ring-green-500 focus:border-green-500 transition-all text-sm outline-none" placeholder="Sandi baru" value={resetForm.newPassword} onChange={e => setResetForm({...resetForm, newPassword: e.target.value})} />
+                      <button type="button" onClick={() => setShowPassword(!showPassword)} className="absolute inset-y-0 right-0 pr-4 flex items-center text-slate-400 hover:text-green-600 transition"><i className={`fas ${showPassword ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
+                    </div>
+                  </div>
+                  <button type="submit" disabled={loading} className="w-full bg-green-600 text-white font-bold py-4 rounded-2xl hover:bg-green-700 transition shadow-lg shadow-green-600/30 mt-4 active:scale-95 transform">
+                    {loading ? <i className="fas fa-spinner fa-spin mr-2"></i> : null}
+                    {loading ? 'Memproses...' : 'Reset Sandi'}
+                  </button>
+                </form>
+              )}
+
+              <div className="text-center mt-8 pt-6 border-t border-slate-100">
+                {view === 'login' && (
+                   <>
+                     <span onClick={() => setView('reset_password')} className="block text-xs font-bold text-green-600 hover:text-green-700 cursor-pointer mb-4 transition">Lupa Kata Sandi?</span>
+                     <p className="text-sm text-slate-500">Belum bergabung? <span onClick={() => setView('register')} className="text-green-600 font-bold cursor-pointer">Daftar Sekarang</span></p>
+                   </>
+                )}
+                {view === 'register' && (
+                   <p className="text-sm text-slate-500">Sudah punya akun? <span onClick={() => setView('login')} className="text-green-600 font-bold cursor-pointer">Masuk di sini</span></p>
+                )}
+                {view === 'reset_password' && (
+                   <p className="text-sm text-slate-500 cursor-pointer hover:text-green-600" onClick={() => setView('login')}><i className="fas fa-arrow-left mr-1"></i> Kembali ke Login</p>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      }
+
+      if (view === 'waiting_approval' || view === 'transfer') {
+        const adminWa = adminSettings['admin_wa_number'] || '6281234567890';
+        const wamsg = `Halo Admin, saya ${user?.name} (Username: ${user?.username}) sudah melakukan transfer Registrasi AYO BERBAGI. Mohon aktivasi akun saya.`;
+        const waLink = `https://wa.me/${adminWa}?text=${encodeURIComponent(wamsg)}`;
+
+        return (
+          <div className="max-w-md mx-auto min-h-screen bg-slate-50 flex flex-col items-center justify-center p-4 relative">
+            <Toast />
+            <div className="bg-white p-8 rounded-[2rem] shadow-[0_10px_40px_rgba(0,0,0,0.04)] border border-slate-100 w-full text-center">
+              {view === 'waiting_approval' ? (
+                <>
+                  <div className="w-20 h-20 bg-blue-50 rounded-full flex items-center justify-center mx-auto mb-6 relative">
+                    <i className="fas fa-hourglass-half text-3xl text-blue-500 animate-pulse"></i>
+                  </div>
+                  <h2 className="text-2xl font-black text-slate-900 mb-2 tracking-tight">Menunggu Verifikasi</h2>
+                  <p className="text-slate-500 text-sm mb-8 leading-relaxed">
+                    Sistem mencatat konfirmasi Anda. Admin sedang mengecek mutasi masuk. Hubungi Admin jika belum aktif.
+                  </p>
+                  <button onClick={() => openExternalLinkSafe(waLink)} className="w-full bg-[#25D366] text-white font-bold py-3.5 rounded-xl shadow-lg shadow-green-500/30 flex justify-center items-center gap-2 mb-3 hover:opacity-90 transition">
+                    <i className="fab fa-whatsapp text-lg"></i> Hubungi Admin
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="w-16 h-16 bg-green-50 text-green-600 rounded-full flex items-center justify-center mx-auto mb-4 border border-green-100">
+                    <i className="fas fa-wallet text-2xl"></i>
+                  </div>
+                  <h2 className="text-xl font-black mb-1 text-slate-900 tracking-tight">Aktivasi Akun</h2>
+                  <p className="text-xs text-slate-500 mb-6">Silakan transfer untuk mengaktifkan sistem bagi hasil Anda.</p>
+                  
+                  <div className="bg-slate-50 p-5 rounded-2xl border border-slate-100 mb-6 text-center">
+                    <p className="text-[10px] text-slate-400 font-bold mb-3 uppercase tracking-widest">TUJUAN TRANSFER</p>
+                    {adminSettings['admin_barcode'] ? (
+                      <div className="flex flex-col items-center justify-center">
+                         <img src={adminSettings['admin_barcode']} alt="QRIS" className="w-48 h-48 object-contain mb-3 rounded-xl border border-slate-200 p-2 bg-white" />
+                         <p className="font-black text-sm text-slate-800">ADMIN PENGELOLA</p>
+                      </div>
+                    ) : (
+                      <div>
+                        {(() => {
+                           let bankInfo = { bank_name: 'BANK BCA', account_number: '1234567890', account_holder: 'Admin' };
+                           try { if(adminSettings['admin_bank_info']) bankInfo = JSON.parse(adminSettings['admin_bank_info']); } catch(e){}
+                           return (
+                               <>
+                                <h3 className="font-black text-lg text-slate-900">{bankInfo.bank_name}</h3>
+                                <p className="text-2xl font-mono my-2 text-green-600 font-bold">{bankInfo.account_number}</p>
+                                <p className="text-xs font-bold text-slate-500 uppercase">a.n {bankInfo.account_holder}</p>
+                               </>
+                           );
+                        })()}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="bg-green-50 p-5 rounded-2xl border border-green-100 mb-8 text-center relative overflow-hidden">
+                    <p className="text-xs text-green-700 font-bold mb-1 relative z-10">TRANSFER NOMINAL INI (KODE UNIK)</p>
+                    <p className="text-4xl font-black text-slate-900 relative z-10">{formatRupiah(user?.transfer_amount || 100000)}</p>
+                    <p className="text-[10px] text-red-500 font-bold mt-2 animate-pulse relative z-10 uppercase tracking-wide">Harap transfer tepat sesuai nominal di atas!</p>
+                  </div>
+
+                  <button 
+                    onClick={async (e) => {
+                      e.preventDefault(); setLoading(true);
+                      try {
+                        const updateRes = await runGAS('updateUser', user.id, { transfer_submitted: 'TRUE' });
+                        if(updateRes && updateRes.success) {
+                            showToast('Berhasil dikonfirmasi!', 'success');
+                            setView('waiting_approval'); 
+                            setTimeout(() => { openExternalLinkSafe(waLink); }, 1000);
+                        } else { showToast('Gagal memproses di database', 'error'); }
+                      } catch (error) { showToast('Terjadi kesalahan koneksi', 'error'); }
+                      setLoading(false);
+                    }} 
+                    disabled={loading}
+                    className="w-full bg-green-600 text-white font-bold py-4 rounded-xl shadow-lg shadow-green-600/30 flex justify-center items-center gap-2 active:scale-95 transform transition hover:bg-green-700">
+                    {loading ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-check-circle"></i>}
+                    {loading ? 'Menyimpan Data...' : 'Konfirmasi Pembayaran'}
+                  </button>
+                </>
+              )}
+              
+              <button onClick={() => { logout(); setView('login'); }} className="w-full mt-6 text-slate-400 hover:text-slate-600 text-sm font-bold flex items-center justify-center gap-2 transition">
+                 <i className="fas fa-sign-out-alt"></i> Keluar Akun
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      let digitalProducts = [];
+      try { if(adminSettings['digital_products']) digitalProducts = JSON.parse(adminSettings['digital_products']); } catch(e){}
+
+      return (
+        <div className="max-w-md mx-auto min-h-screen bg-white flex flex-col relative pb-20 overflow-hidden shadow-2xl">
+          <Toast />
+          
+          <div className="bg-white px-6 pt-8 pb-4 relative z-10 flex justify-between items-center">
+             <div className="flex items-center gap-3">
+                 <div className="w-8 h-8 flex items-center justify-center text-slate-600"><i className="fas fa-bars text-xl"></i></div>
+                 <h1 className="font-bold text-slate-800 text-lg tracking-tight">Portal Ayo Berbagi</h1>
+             </div>
+             <div onClick={() => setActiveTab('profile')} className="w-10 h-10 rounded-full flex items-center justify-center font-bold overflow-hidden cursor-pointer">
+                 <img src={`https://ui-avatars.com/api/?name=${user?.name}&background=f1f5f9&color=475569&bold=true`} alt="Avatar" className="w-full h-full object-cover"/>
+             </div>
+          </div>
+
+          <div className="flex-1 overflow-y-auto custom-scroll p-5">
+              
+              {/* TAB: BERANDA */}
+              {activeTab === 'beranda' && (
+                  <div className="space-y-4 animate-fade-in">
+                      
+                      <div className="px-1 pb-2">
+                          <p className="text-slate-600 text-sm">Selamat datang kembali,</p>
+                          <h2 className="text-3xl font-bold text-green-800 mt-0.5">Hi {user?.name.split(' ')[0]}!</h2>
+                          <p className="text-xs font-semibold text-slate-500 mt-1 uppercase tracking-widest">ID: {user?.ref_code}</p>
+                      </div>
+
+                      <div className="bg-white p-5 rounded-[1.25rem] shadow-sm border border-green-700 relative overflow-hidden">
+                        <div className="flex justify-between items-start mb-4 relative z-10">
+                            <div>
+                                <h3 className="text-xl font-bold text-green-800 leading-tight mb-1">Ayo Berbagi<br/>Mobile Portal</h3>
+                                <p className="text-[11px] text-slate-600">Optimalkan jaringan dan pasif income Anda.</p>
+                            </div>
+                            <div className="w-20 h-20 shrink-0 flex items-center justify-center absolute -right-2 -top-2 opacity-10">
+                                <i className="fas fa-hand-holding-heart text-7xl text-green-700"></i>
+                            </div>
+                        </div>
+                        
+                        <div className="relative z-10 bg-slate-100/80 rounded-lg p-2.5 mb-4 flex items-center overflow-hidden">
+                           <i className="fas fa-link text-slate-400 ml-2 mr-3 shrink-0 text-xs"></i>
+                           <input type="text" readOnly value={referralLink} className="w-full bg-transparent border-none text-[11px] text-slate-600 font-mono outline-none truncate" />
+                        </div>
+                        
+                        <div className="flex gap-2 relative z-10">
+                          <button onClick={handleCopyLinkOnly} className="flex-1 bg-blue-600 text-white py-2.5 rounded-lg text-xs font-bold hover:bg-blue-700 transition flex justify-center items-center gap-2">
+                            <i className="fas fa-copy"></i> Salin Link
+                          </button>
+                          <button onClick={() => setIsShareModalOpen(true)} className="flex-1 bg-blue-600 text-white py-2.5 rounded-lg text-xs font-bold hover:bg-blue-700 transition flex justify-center items-center gap-2">
+                            <i className="fas fa-share-nodes"></i> Bagikan
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="bg-green-700 p-5 rounded-[1.25rem] text-white shadow-md relative overflow-hidden">
+                          <p className="text-[10px] text-green-100 uppercase tracking-widest mb-1 relative z-10">SALDO TERSEDIA</p>
+                          <h2 className="text-3xl font-bold tracking-tight relative z-10">{formatRupiah(user?.balance)}</h2>
+                      </div>
+                      
+                      <div>
+                          <div className="flex justify-between items-end px-1 mb-3 mt-5">
+                              <h3 className="font-bold text-slate-800 text-lg">Statistik Jaringan Anda</h3>
+                              <span onClick={() => setActiveTab('jaringan')} className="text-[11px] text-slate-500 cursor-pointer hover:text-green-700">View all</span>
+                          </div>
+                          
+                          <div className="grid grid-cols-2 gap-3">
+                              <div className="bg-green-700 p-4 rounded-[1.25rem] text-white shadow-md flex flex-col justify-between h-28">
+                                  <div className="flex items-center gap-2">
+                                      <div className="w-6 h-6 bg-white/20 rounded-full flex items-center justify-center shrink-0"><i className="fas fa-dollar-sign text-[10px]"></i></div>
+                                      <p className="text-[10px] text-green-100 leading-tight">Total<br/>Komisi</p>
+                                  </div>
+                                  <p className="text-lg font-bold truncate">{formatRupiah(user?.total_earnings)}</p>
+                              </div>
+                              <div className="bg-[#e6f0e9] p-4 rounded-[1.25rem] text-green-900 shadow-sm flex flex-col justify-between h-28">
+                                  <div className="flex items-center gap-2">
+                                      <div className="w-6 h-6 bg-green-700 text-white rounded-full flex items-center justify-center shrink-0"><i className="fas fa-medal text-[10px]"></i></div>
+                                      <p className="text-[10px] font-medium leading-tight text-slate-600">Status<br/>Member</p>
+                                  </div>
+                                  <p className="text-sm font-bold text-green-800">{String(user?.status).toUpperCase() === 'ACTIVE' ? 'Aktif' : 'Menunggu'}</p>
+                              </div>
+                              <div className="bg-[#e6f0e9] p-4 rounded-[1.25rem] text-green-900 shadow-sm flex flex-col justify-between h-28">
+                                  <div className="flex items-center gap-2">
+                                      <div className="w-6 h-6 text-green-700 flex items-center justify-center shrink-0"><i className="fas fa-users text-sm"></i></div>
+                                      <p className="text-[10px] font-medium leading-tight text-slate-600">Jumlah<br/>Referral</p>
+                                  </div>
+                                  <p className="text-sm font-bold text-green-800">{downlines.length} <span className="text-[10px] font-normal text-slate-500">Orang</span></p>
+                              </div>
+                              <div className="bg-[#e6f0e9] p-4 rounded-[1.25rem] text-green-900 shadow-sm flex flex-col justify-between h-28">
+                                  <div className="flex items-center gap-2">
+                                      <div className="w-6 h-6 text-green-700 flex items-center justify-center shrink-0"><i className="fas fa-chart-line text-sm"></i></div>
+                                      <p className="text-[10px] font-medium leading-tight text-slate-600">Bergabung<br/>Tanggal</p>
+                                  </div>
+                                  <p className="text-xs font-bold text-green-800 truncate">{user?.created_at?.substring(0, 10)}</p>
+                              </div>
+                          </div>
+                      </div>
+
+                      <div className="mt-5">
+                        <button onClick={() => setIsWorkflowModalOpen(true)} className="w-full bg-[#f8fafc] border border-slate-200 p-4 rounded-[1.25rem] flex items-center justify-between hover:bg-slate-100 transition">
+                          <div className="flex items-center gap-3">
+                              <div className="w-10 h-10 bg-green-100 rounded-full flex items-center justify-center text-green-700"><i className="fas fa-book-open text-sm"></i></div>
+                              <div className="text-left">
+                                  <p className="text-sm font-bold text-slate-800">Pelajari Cara Kerja</p>
+                                  <p className="text-[10px] text-slate-500">Baca panduan sistem komisi lengkap</p>
+                              </div>
+                          </div>
+                          <i className="fas fa-chevron-right text-slate-400 text-xs"></i>
+                        </button>
+                      </div>
+                  </div>
+              )}
+
+              {/* TAB: JARINGAN */}
+              {activeTab === 'jaringan' && (
+                  <div className="space-y-4 animate-fade-in">
+                      <h2 className="text-xl font-bold text-slate-800 mb-4 px-1">Skema Jaringan</h2>
+                      
+                      <div className="bg-white p-5 rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 flex items-center justify-between mb-2">
+                        <div>
+                           <p className="text-[10px] text-slate-400 font-bold tracking-widest uppercase mb-1">Upline Anda</p>
+                           <p className="font-bold text-green-700">{String(user?.parent_id).toUpperCase() === 'ADMIN' ? 'ADMIN PENGELOLA' : user?.parent_id}</p>
+                        </div>
+                        <div className="w-10 h-10 bg-green-50 rounded-full flex items-center justify-center text-green-600"><i className="fas fa-sitemap"></i></div>
+                      </div>
+
+                      <div className="bg-white rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
+                          <div className="bg-slate-50/50 px-5 py-3 border-b border-slate-100">
+                              <h3 className="font-bold text-slate-700 text-sm flex items-center gap-2"><i className="fas fa-users text-green-600"></i> Referral Langsung (Level 1)</h3>
+                          </div>
+                          <div className="divide-y divide-slate-50">
+                              {downlines.length === 0 ? (
+                                  <p className="p-6 text-center text-sm text-slate-400 font-medium">Belum ada anggota yang mendaftar via link Anda.</p>
+                              ) : downlines.map((dl, i) => (
+                                  <div key={i} className="p-4 flex items-center justify-between hover:bg-slate-50/50 transition">
+                                      <div className="flex items-center gap-3">
+                                          <div className="w-10 h-10 bg-slate-100 rounded-full flex items-center justify-center font-bold text-slate-500 text-xs border border-slate-200 shrink-0">
+                                              {dl.name.substring(0,2).toUpperCase()}
+                                          </div>
+                                          <div>
+                                              <p className="font-bold text-slate-800 text-sm">{dl.name}</p>
+                                              <p className="text-[10px] text-slate-500 font-medium">{dl.phone}</p>
+                                          </div>
+                                      </div>
+                                      <span className={`px-2 py-1 text-[9px] font-bold rounded-md ${String(dl.status).toUpperCase() === 'ACTIVE' ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
+                                          {dl.status}
+                                      </span>
+                                  </div>
+                              ))}
+                          </div>
+                      </div>
+                  </div>
+              )}
+
+              {/* TAB: PRODUK DIGITAL */}
+              {activeTab === 'produk' && (
+                  <div className="space-y-4 animate-fade-in">
+                      <div className="bg-green-700 p-6 rounded-2xl text-white shadow-lg relative overflow-hidden mb-4">
+                          <div className="absolute right-0 top-0 opacity-10"><i className="fas fa-box-open text-8xl"></i></div>
+                          <h2 className="text-xl font-bold relative z-10 mb-1">Produk Digital</h2>
+                          <p className="text-xs text-green-100 relative z-10">Klaim bonus akses eksklusif Anda.</p>
+                      </div>
+                      
+                      <div className="grid grid-cols-1 gap-3">
+                          {digitalProducts.length === 0 ? (
+                              <div className="bg-white p-8 rounded-2xl text-center border border-slate-100 shadow-sm">
+                                  <i className="fas fa-box text-3xl text-slate-200 mb-3"></i>
+                                  <p className="text-sm text-slate-400 font-medium">Belum ada produk digital.</p>
+                              </div>
+                          ) : digitalProducts.map((prod, idx) => (
+                              <div key={idx} className="bg-white p-4 rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 flex items-center justify-between gap-3">
+                                  <div className="flex items-center gap-3">
+                                      <div className="w-10 h-10 bg-[#e6f0e9] text-green-700 rounded-xl flex items-center justify-center text-sm shrink-0"><i className="fas fa-download"></i></div>
+                                      <div>
+                                          <h3 className="font-bold text-slate-800 text-sm leading-tight line-clamp-1">{prod.name}</h3>
+                                          <p className="text-[10px] text-slate-400 font-medium mt-0.5">Akses Premium Member</p>
+                                      </div>
+                                  </div>
+                                  <button onClick={() => openExternalLinkSafe(prod.link)} className="px-3 py-1.5 bg-green-600 text-white font-bold text-xs rounded-lg hover:bg-green-700 transition shrink-0 shadow-sm">Buka</button>
+                              </div>
+                          ))}
+                      </div>
+                  </div>
+              )}
+
+              {/* TAB: WITHDRAW */}
+              {activeTab === 'withdraw' && (
+                  <div className="space-y-4 animate-fade-in">
+                      <div className="bg-green-700 p-5 rounded-[1.25rem] text-white shadow-md flex justify-between items-center relative overflow-hidden">
+                          <div className="relative z-10">
+                              <p className="text-[10px] text-green-100 uppercase tracking-widest mb-1">SALDO TERSEDIA</p>
+                              <p className="text-2xl font-bold">{formatRupiah(user?.balance)}</p>
+                          </div>
+                          <div className="w-12 h-12 bg-white/20 rounded-full flex items-center justify-center text-xl relative z-10"><i className="fas fa-wallet"></i></div>
+                      </div>
+
+                      <div className="bg-white p-5 rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100">
+                          <h3 className="font-bold text-slate-800 mb-4 flex items-center gap-2 text-sm"><i className="fas fa-money-bill-wave text-green-600"></i> Form Penarikan</h3>
+                          <form onSubmit={handleWithdraw} className="space-y-4">
+                              <div>
+                                  <label className="block text-xs font-semibold text-slate-600 mb-1">Nominal (Min. Rp 80.000)</label>
+                                  <div className="relative">
+                                      <span className="absolute inset-y-0 left-0 pl-4 flex items-center font-bold text-slate-400 text-sm">Rp</span>
+                                      <input type="number" required min="80000" max={user?.balance || 0} className="w-full pl-10 pr-4 py-3 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500 outline-none bg-slate-50 text-sm" placeholder="80000" value={withdrawForm.amount} onChange={e => setWithdrawForm({...withdrawForm, amount: e.target.value})} />
+                                  </div>
+                              </div>
+                              <div className="grid grid-cols-2 gap-3">
+                                  <div>
+                                      <label className="block text-xs font-semibold text-slate-600 mb-1 ml-1">Nama Bank / E-Wallet</label>
+                                      <input type="text" required placeholder="BCA / DANA" className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none uppercase" value={withdrawForm.bank_name} onChange={e => setWithdrawForm({...withdrawForm, bank_name: e.target.value.toUpperCase()})} />
+                                  </div>
+                                  <div>
+                                      <label className="block text-xs font-semibold text-slate-600 mb-1 ml-1">No. Rekening</label>
+                                      <input type="number" required placeholder="0812..." className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm font-mono outline-none" value={withdrawForm.account_number} onChange={e => setWithdrawForm({...withdrawForm, account_number: e.target.value})} />
+                                  </div>
+                              </div>
+                              <div>
+                                  <label className="block text-xs font-semibold text-slate-600 mb-1 ml-1">Nama Pemilik Rekening</label>
+                                  <input type="text" required placeholder="Sesuai buku tabungan" className="w-full px-4 py-3 bg-slate-50 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 text-sm outline-none" value={withdrawForm.account_name} onChange={e => setWithdrawForm({...withdrawForm, account_name: e.target.value})} />
+                              </div>
+                              <button type="submit" disabled={loading} className="w-full bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 transition shadow-md mt-2 flex justify-center items-center gap-2">
+                                  {loading ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-paper-plane"></i>}
+                                  Ajukan Penarikan
+                              </button>
+                          </form>
+                      </div>
+
+                      <div className="bg-white rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden mt-6">
+                           <div className="bg-slate-50/50 px-5 py-3 border-b border-slate-100">
+                              <h3 className="font-bold text-slate-700 text-sm flex items-center gap-2"><i className="fas fa-history text-slate-400"></i> Riwayat Anda</h3>
+                          </div>
+                          <div className="divide-y divide-slate-50">
+                              {wdHistory.length === 0 ? (
+                                  <p className="p-6 text-center text-sm text-slate-400 font-medium">Belum ada riwayat penarikan.</p>
+                              ) : wdHistory.map(wd => (
+                                  <div key={wd.id} className="p-4 flex items-center justify-between">
+                                      <div>
+                                          <p className="font-bold text-slate-800 text-sm">{formatRupiah(wd.amount)}</p>
+                                          <p className="text-[10px] text-slate-500 font-medium mt-0.5">{wd.bank_name} - {wd.account_number}</p>
+                                          <p className="text-[9px] text-slate-400 mt-1">{wd.created_at}</p>
+                                      </div>
+                                      <span className={`px-2 py-1 text-[9px] font-bold rounded-md ${String(wd.status).toUpperCase() === 'PENDING' ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700'}`}>
+                                          {wd.status}
+                                      </span>
+                                  </div>
+                              ))}
+                          </div>
+                      </div>
+                  </div>
+              )}
+
+              {/* TAB: PROFIL */}
+              {activeTab === 'profile' && (
+                  <div className="space-y-4 animate-fade-in">
+                      <div className="bg-white p-6 rounded-[2rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 text-center relative mt-6">
+                          <div className="w-20 h-20 bg-green-50 rounded-full flex items-center justify-center font-black text-2xl text-green-600 border-4 border-white shadow-sm absolute -top-10 left-1/2 transform -translate-x-1/2 overflow-hidden">
+                             <img src={`https://ui-avatars.com/api/?name=${user?.name}&background=e6f0e9&color=15803d&bold=true&size=128`} alt="Avatar" className="w-full h-full object-cover"/>
+                          </div>
+                          
+                          <div className="mt-10">
+                              <h2 className="text-xl font-bold text-slate-800">{user?.name}</h2>
+                              <p className="text-xs font-medium text-slate-400 mb-3">@{user?.username}</p>
+                              <span className={`px-3 py-1 text-[10px] font-bold rounded-full ${String(user?.status).toUpperCase() === 'ACTIVE' ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
+                                  STATUS: {user?.status}
+                              </span>
+                          </div>
+                          
+                          <div className="mt-6 text-left space-y-3 bg-slate-50/50 p-4 rounded-xl border border-slate-100">
+                              <div className="flex justify-between items-center border-b border-slate-100 pb-2">
+                                  <span className="text-[11px] text-slate-500 font-medium">No. Telepon</span>
+                                  <span className="text-xs font-bold text-slate-800">{user?.phone}</span>
+                              </div>
+                              <div className="flex justify-between items-center border-b border-slate-100 pb-2">
+                                  <span className="text-[11px] text-slate-500 font-medium">Upline</span>
+                                  <span className="text-xs font-bold text-green-600">{String(user?.parent_id).toUpperCase() === 'ADMIN' ? 'ADMIN' : user?.parent_id}</span>
+                              </div>
+                              <div className="flex justify-between items-center">
+                                  <span className="text-[11px] text-slate-500 font-medium">Bergabung</span>
+                                  <span className="text-xs font-bold text-slate-800">{user?.created_at?.substring(0, 10)}</span>
+                              </div>
+                          </div>
+
+                          <button onClick={logout} className="w-full mt-6 bg-red-50 text-red-500 font-bold py-3 rounded-xl hover:bg-red-100 transition flex items-center justify-center gap-2 text-sm">
+                              <i className="fas fa-sign-out-alt"></i> Keluar
+                          </button>
+                      </div>
+                  </div>
+              )}
+          </div>
+
+          {/* BOTTOM NAVIGATION */}
+          <div className="fixed bottom-0 left-0 right-0 max-w-md mx-auto bg-white shadow-[0_-5px_15px_-10px_rgba(0,0,0,0.1)] rounded-t-[1.5rem] z-40 px-6 py-2 pb-safe border-t border-slate-100 flex justify-between items-center h-[70px]">
+             <button onClick={() => setActiveTab('beranda')} className={`flex flex-col items-center p-1 w-12 transition-all ${activeTab === 'beranda' ? 'text-green-700' : 'text-slate-400 hover:text-slate-600'}`}>
+                 <i className="fas fa-home text-xl mb-1"></i>
+                 <span className="text-[9px] font-medium">Beranda</span>
+             </button>
+             <button onClick={() => setActiveTab('jaringan')} className={`flex flex-col items-center p-1 w-12 transition-all ${activeTab === 'jaringan' ? 'text-green-700' : 'text-slate-400 hover:text-slate-600'}`}>
+                 <i className="fas fa-sitemap text-xl mb-1"></i>
+                 <span className="text-[9px] font-medium">Jaringan</span>
+             </button>
+             
+             {/* Tombol Tengah (Floating Logo) */}
+             <div className="relative -top-7 flex justify-center w-16">
+                 <button onClick={() => setActiveTab('produk')} className="relative w-16 h-16 bg-[#182848] text-amber-300 rounded-full flex flex-col items-center justify-center shadow-lg transform hover:-translate-y-1 transition border-[3px] border-white">
+                     <i className="fas fa-hand-holding-heart text-xl mb-0.5"></i>
+                     <span className="text-[7px] font-bold tracking-widest text-white leading-tight">PRODUK</span>
+                 </button>
+             </div>
+             
+             <button onClick={() => setActiveTab('withdraw')} className={`flex flex-col items-center p-1 w-12 transition-all ${activeTab === 'withdraw' ? 'text-green-700' : 'text-slate-400 hover:text-slate-600'}`}>
+                 <i className="fas fa-wallet text-xl mb-1"></i>
+                 <span className="text-[9px] font-medium">Tarik Dana</span>
+             </button>
+             <button onClick={() => setActiveTab('profile')} className={`flex flex-col items-center p-1 w-12 transition-all ${activeTab === 'profile' ? 'text-green-700' : 'text-slate-400 hover:text-slate-600'}`}>
+                 <i className="fas fa-user text-xl mb-1"></i>
+                 <span className="text-[9px] font-medium">Profil</span>
+             </button>
+          </div>
+
+          {/* MODAL BERBAGI */}
+          {isShareModalOpen && (
+            <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60 backdrop-blur-sm animate-fade-in sm:items-center sm:p-4">
+              <div className="absolute inset-0" onClick={() => setIsShareModalOpen(false)}></div>
+              <div className="bg-white w-full max-w-md rounded-t-3xl sm:rounded-3xl p-6 shadow-2xl relative z-10 animate-slide-up">
+                <div className="flex justify-between items-center mb-6">
+                  <h3 className="font-bold text-lg text-slate-800">Bagikan Melalui</h3>
+                  <button onClick={() => setIsShareModalOpen(false)} className="w-8 h-8 bg-slate-100 rounded-full text-slate-500 hover:bg-slate-200 flex items-center justify-center"><i className="fas fa-times"></i></button>
+                </div>
+                <div className="grid grid-cols-3 gap-4 mb-2">
+                  <button onClick={() => openExternalLinkSafe(`https://wa.me/?text=${encodeURIComponent(shareText)}`)} className="flex flex-col items-center gap-2">
+                    <div className="w-14 h-14 bg-[#25D366] text-white rounded-2xl flex items-center justify-center text-3xl shadow-sm hover:opacity-90"><i className="fab fa-whatsapp"></i></div>
+                    <span className="text-xs font-bold text-slate-600">WhatsApp</span>
+                  </button>
+                  <button onClick={() => openExternalLinkSafe(`https://t.me/share/url?url=${encodeURIComponent(referralLink)}&text=${encodeURIComponent("🚀 AYO BERBAGI - Daftar sekarang!")}`)} className="flex flex-col items-center gap-2">
+                    <div className="w-14 h-14 bg-[#0088cc] text-white rounded-2xl flex items-center justify-center text-3xl shadow-sm hover:opacity-90"><i className="fab fa-telegram-plane"></i></div>
+                    <span className="text-xs font-bold text-slate-600">Telegram</span>
+                  </button>
+                  <button onClick={() => openExternalLinkSafe(`https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(referralLink)}`)} className="flex flex-col items-center gap-2">
+                    <div className="w-14 h-14 bg-[#1877F2] text-white rounded-2xl flex items-center justify-center text-3xl shadow-sm hover:opacity-90"><i className="fab fa-facebook-f"></i></div>
+                    <span className="text-xs font-bold text-slate-600">Facebook</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* MODAL CARA KERJA / WORKFLOW */}
+          {isWorkflowModalOpen && (
+              <div className="fixed inset-0 z-50 flex items-end justify-center bg-slate-900/60 backdrop-blur-sm animate-fade-in sm:items-center sm:p-4">
+                  <div className="absolute inset-0" onClick={() => setIsWorkflowModalOpen(false)}></div>
+                  <div className="bg-white w-full max-w-md h-[85vh] rounded-t-3xl sm:rounded-3xl shadow-2xl relative z-10 animate-slide-up flex flex-col">
+                      <div className="p-5 border-b border-slate-100 flex justify-between items-center shrink-0">
+                          <h3 className="font-black text-lg text-slate-800 flex items-center gap-2"><i className="fas fa-book-open text-green-600"></i> Panduan Sistem</h3>
+                          <button onClick={() => setIsWorkflowModalOpen(false)} className="w-8 h-8 bg-slate-100 rounded-full text-slate-500 hover:bg-slate-200 transition flex items-center justify-center"><i className="fas fa-times"></i></button>
+                      </div>
+                      <div className="p-6 overflow-y-auto custom-scroll flex-1 whitespace-pre-wrap text-sm text-slate-600 leading-relaxed font-medium">
+                          {adminSettings['app_workflow_info'] || "Panduan belum tersedia."}
+                      </div>
+                      <div className="p-5 border-t border-slate-100 shrink-0 bg-slate-50 rounded-b-3xl">
+                          <button onClick={() => setIsWorkflowModalOpen(false)} className="w-full bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 shadow-sm transition">Saya Mengerti</button>
+                      </div>
+                  </div>
+              </div>
+          )}
+        </div>
+      );
+    }
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
