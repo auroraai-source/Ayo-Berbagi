@@ -42,6 +42,10 @@
     // =======================================================================
     const FIREBASE_CONFIG_ENDPOINT = "/api/firebase-config";
 
+    const REGISTRATION_FEE = 150000;
+    const UPLINE_COMMISSION = 25000;
+    const MAX_UPLINE_LEVELS = 4;
+
     let db = null;
     let isDemoMode = false;
     let firebaseInitPromise = null;
@@ -60,7 +64,7 @@
         settings: [
           { key: 'admin_wa_number', value: '6281234567890' },
           { key: 'admin_bank_info', value: JSON.stringify({ bank_name: 'BANK BCA', account_number: '1234567890', account_holder: 'Admin Ayo Berbagi' }) },
-          { key: 'app_workflow_info', value: '1. Daftar akun baru menggunakan kode referral.\n2. Lakukan transfer aktivasi sesuai nominal unik.\n3. Admin akan memverifikasi dan mengaktifkan akun Anda.\n4. Bagikan link referral untuk mendapatkan komisi hingga 5 level.' },
+          { key: 'app_workflow_info', value: '1. Daftar akun baru menggunakan kode referral.\n2. Lakukan transfer aktivasi Rp 150.000 sesuai nominal unik.\n3. Admin akan memverifikasi dan mengaktifkan akun Anda.\n4. Dana Rp 150.000 dibagi Rp 25.000 ke 4 upline aktif di atas Anda (total Rp 100.000) dan Rp 50.000 untuk Admin Pengelola.' },
           { key: 'digital_products', value: JSON.stringify([{ name: 'E-Book Panduan Sukses Berbagi', link: 'https://google.com' }]) }
         ]
       };
@@ -187,6 +191,60 @@
       }
     }
 
+    // Helper: menelusuri maksimal 4 nama upline di atas member
+    const getUplineChain = (currentUser, usersList, maxDepth = MAX_UPLINE_LEVELS) => {
+      if (!currentUser || !Array.isArray(usersList)) return [];
+      const chain = [];
+      const visited = new Set([
+        String(currentUser.id || '').toLowerCase(),
+        String(currentUser.ref_code || '').toLowerCase()
+      ].filter(Boolean));
+
+      let currParentId = currentUser.parent_id;
+
+      for (let level = 1; level <= maxDepth; level++) {
+        if (!currParentId || String(currParentId).trim() === '' || String(currParentId).trim().toUpperCase() === 'ADMIN') {
+          break;
+        }
+        const parentKey = String(currParentId).trim().toLowerCase();
+        if (visited.has(parentKey)) break;
+
+        const parentUser = usersList.find(u =>
+          String(u.ref_code || '').trim().toLowerCase() === parentKey ||
+          String(u.id || '').trim().toLowerCase() === parentKey
+        );
+
+        if (!parentUser) break;
+
+        visited.add(String(parentUser.id || '').toLowerCase());
+        visited.add(String(parentUser.ref_code || '').toLowerCase());
+
+        chain.push({
+          level,
+          id: parentUser.id,
+          name: parentUser.name || parentUser.username || 'Member',
+          username: parentUser.username || '',
+          phone: parentUser.phone || '-',
+          ref_code: parentUser.ref_code || parentUser.id,
+          status: parentUser.status || 'PENDING',
+          amount: UPLINE_COMMISSION
+        });
+
+        currParentId = parentUser.parent_id;
+      }
+
+      return chain;
+    };
+
+    // Urutkan transaksi distribusi keluar: Level 1, 2, 3, 4 lalu Admin Pengelola (Level 0)
+    const sortOutgoingTxs = (list) => {
+      return [...list].sort((a, b) => {
+        const la = Number(a.level) === 0 ? 99 : Number(a.level || 99);
+        const lb = Number(b.level) === 0 ? 99 : Number(b.level || 99);
+        return la - lb;
+      });
+    };
+
     // =======================================================================
     // KOMPONEN UTAMA APLIKASI
     // =======================================================================
@@ -213,8 +271,11 @@
       const [withdrawForm, setWithdrawForm] = useState({ amount: '', bank_name: '', account_number: '', account_name: '' });
       const [showPassword, setShowPassword] = useState(false);
       
+      const [allUsers, setAllUsers] = useState([]);
       const [downlines, setDownlines] = useState([]);
       const [wdHistory, setWdHistory] = useState([]);
+      const [incomingTxs, setIncomingTxs] = useState([]);
+      const [outgoingTxs, setOutgoingTxs] = useState([]);
 
       // FUNGSI BANTU MEMPROSES SETTING
       const processSettings = (settingsData) => {
@@ -308,19 +369,23 @@
         };
       }, []);
 
-      // EFEK REAL-TIME USER, DOWNLINES & WITHDRAWALS SAAT LOGIN
+      // EFEK REAL-TIME USER, JARINGAN, WITHDRAWALS & RIWAYAT TRANSFER SAAT LOGIN
       useEffect(() => {
           if (!user || !user.id) return;
           let unsubUser = null;
           let unsubDownlines = null;
           let unsubWds = null;
+          let unsubIncomingTxs = null;
+          let unsubOutgoingTxs = null;
           let isMounted = true;
 
           // Sinkronisasi khusus Mode Preview Lokal
           if (!firebaseReady || isDemoMode) {
               const syncDemoUser = () => {
                   const demo = getDemoDB();
-                  const updated = demo.users.find(u => String(u.id) === String(user.id));
+                  const usersList = demo.users || [];
+                  setAllUsers(usersList);
+                  const updated = usersList.find(u => String(u.id) === String(user.id));
                   if (updated) {
                       setUser(prev => JSON.stringify(prev) !== JSON.stringify(updated) ? updated : prev);
                       if (String(updated.status).toUpperCase() === 'ACTIVE') {
@@ -328,8 +393,18 @@
                       }
                   }
                   const myRef = String(user.ref_code || '').toLowerCase();
-                  setDownlines(demo.users.filter(u => String(u.parent_id || '').toLowerCase() === myRef));
-                  setWdHistory(demo.withdrawals.filter(w => String(w.user_id) === String(user.id)));
+                  setDownlines(usersList.filter(u => String(u.parent_id || '').toLowerCase() === myRef));
+                  setWdHistory((demo.withdrawals || []).filter(w => String(w.user_id) === String(user.id)));
+
+                  const allTxs = demo.transactions || [];
+                  setIncomingTxs(
+                      allTxs
+                          .filter(t => String(t.user_id) === String(user.id))
+                          .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+                  );
+                  setOutgoingTxs(
+                      sortOutgoingTxs(allTxs.filter(t => String(t.from_user_id) === String(user.id)))
+                  );
               };
               syncDemoUser();
               window.addEventListener('ayo-berbagi-demo-update', syncDemoUser);
@@ -358,11 +433,12 @@
                       }
                   });
 
-                  // 2. Real-time Downlines (Level 1)
+                  // 2. Real-time Semua Member (untuk Downline Level 1 & 4 Upline penerima transfer)
                   unsubDownlines = firestore.collection('users').onSnapshot((snap) => {
+                      const all = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                      setAllUsers(all);
                       const myRef = String(user.ref_code || '').toLowerCase();
-                      const list = snap.docs
-                          .map(doc => ({ id: doc.id, ...doc.data() }))
+                      const list = all
                           .filter(u => String(u.parent_id || '').toLowerCase() === myRef)
                           .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
                       setDownlines(list);
@@ -377,6 +453,24 @@
                               .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
                           setWdHistory(list);
                       });
+
+                  // 4. Real-time Riwayat Terima Transfer (Komisi Masuk Rp 25.000)
+                  unsubIncomingTxs = firestore.collection('transactions')
+                      .where('user_id', '==', String(user.id))
+                      .onSnapshot((snap) => {
+                          const list = snap.docs
+                              .map(doc => ({ id: doc.id, ...doc.data() }))
+                              .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+                          setIncomingTxs(list);
+                      });
+
+                  // 5. Real-time Riwayat Pembagian Dana Pendaftaran (Rp 150.000 ke 4 Upline + Admin)
+                  unsubOutgoingTxs = firestore.collection('transactions')
+                      .where('from_user_id', '==', String(user.id))
+                      .onSnapshot((snap) => {
+                          const list = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                          setOutgoingTxs(sortOutgoingTxs(list));
+                      });
               } catch (e) {
                   // Abaikan jika listener ditutup saat unmount
               }
@@ -389,6 +483,8 @@
               if (typeof unsubUser === 'function') unsubUser();
               if (typeof unsubDownlines === 'function') unsubDownlines();
               if (typeof unsubWds === 'function') unsubWds();
+              if (typeof unsubIncomingTxs === 'function') unsubIncomingTxs();
+              if (typeof unsubOutgoingTxs === 'function') unsubOutgoingTxs();
           };
       }, [user?.id, firebaseReady]);
 
@@ -442,7 +538,7 @@
           if (isExist) { showToast('Username sudah digunakan.', 'error'); setLoading(false); return; }
 
           const uniqueCode = Math.floor(Math.random() * 900) + 100; // Generate angka 100-999
-          const transferAmount = 100000 + uniqueCode;
+          const transferAmount = REGISTRATION_FEE + uniqueCode;
           const newUserId = 'USER-' + new Date().getTime();
           
           const newUser = {
@@ -485,8 +581,11 @@
         setUser(null); setView('login');
         setLoginForm({ username: '', password: '' }); setShowPassword(false);
         setActiveTab('beranda');
+        setAllUsers([]);
         setDownlines([]);
         setWdHistory([]);
+        setIncomingTxs([]);
+        setOutgoingTxs([]);
       };
 
       const handleWithdraw = async (e) => {
@@ -519,6 +618,17 @@
       const formatRupiah = (angka) => {
           const num = Number(angka) || 0;
           return 'Rp ' + num.toLocaleString('id-ID');
+      };
+
+      const findUserName = (targetId) => {
+          if (!targetId) return '';
+          const key = String(targetId).trim().toLowerCase();
+          if (key === 'admin') return 'Admin Pengelola';
+          const match = allUsers.find(u =>
+              String(u.id || '').trim().toLowerCase() === key ||
+              String(u.ref_code || '').trim().toLowerCase() === key
+          );
+          return match ? (match.name || match.username || '') : '';
       };
 
       const openExternalLinkSafe = (url) => {
@@ -565,6 +675,12 @@
               </div>
           );
       };
+
+      // Data 4 nama upline di atas member & perhitungan bagian Admin Pengelola
+      const uplineChain = getUplineChain(user, allUsers, MAX_UPLINE_LEVELS);
+      const activeUplinesCount = uplineChain.filter(u => String(u.status).toUpperCase() === 'ACTIVE').length;
+      const estimatedAdminShare = REGISTRATION_FEE - (activeUplinesCount * UPLINE_COMMISSION);
+      const totalOutgoingAmount = outgoingTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
 
       if (view === 'login' || view === 'register' || view === 'reset_password') {
         return (
@@ -708,9 +824,59 @@
                   </button>
                   {!firebaseReady && (
                     <button
-                      onClick={async () => {
-                        await runBackend('updateUser', user.id, { status: 'ACTIVE', balance: 150000, total_earnings: 150000 });
-                        showToast('Simulasi ACC Admin berhasil! Masuk ke Dashboard.', 'success');
+                      onClick={() => {
+                        const demo = getDemoDB();
+                        const nowStr = new Date().toISOString().replace('T', ' ').substring(0, 16);
+                        const memberName = user.name || user.username || 'Member';
+                        const chain = getUplineChain(user, demo.users || [], MAX_UPLINE_LEVELS);
+                        let distributed = 0;
+
+                        demo.users = (demo.users || []).map(u => {
+                          if (String(u.id) === String(user.id)) return { ...u, status: 'ACTIVE' };
+                          const matched = chain.find(c => String(c.id) === String(u.id) && String(c.status).toUpperCase() === 'ACTIVE');
+                          if (matched) {
+                            distributed += UPLINE_COMMISSION;
+                            return {
+                              ...u,
+                              balance: (Number(u.balance) || 0) + UPLINE_COMMISSION,
+                              total_earnings: (Number(u.total_earnings) || 0) + UPLINE_COMMISSION
+                            };
+                          }
+                          return u;
+                        });
+
+                        const newTxs = [];
+                        chain.forEach(c => {
+                          if (String(c.status).toUpperCase() === 'ACTIVE') {
+                            newTxs.push({
+                              id: `TX-${Date.now()}-L${c.level}-${Math.floor(Math.random() * 1000)}`,
+                              user_id: c.id,
+                              to_user_name: c.name,
+                              from_user_id: user.id,
+                              from_user_name: memberName,
+                              amount: UPLINE_COMMISSION,
+                              level: c.level,
+                              description: `Komisi Level ${c.level} dari aktivasi ${memberName} untuk ${c.name}`,
+                              created_at: nowStr
+                            });
+                          }
+                        });
+                        const adminRemainder = REGISTRATION_FEE - distributed;
+                        newTxs.push({
+                          id: `TX-${Date.now()}-ADMIN-${Math.floor(Math.random() * 1000)}`,
+                          user_id: 'ADMIN',
+                          to_user_name: 'Admin Pengelola',
+                          from_user_id: user.id,
+                          from_user_name: memberName,
+                          amount: adminRemainder,
+                          level: 0,
+                          description: `Sisa Dana Aktivasi (${memberName}) untuk Admin Pengelola`,
+                          created_at: nowStr
+                        });
+
+                        demo.transactions = [...(demo.transactions || []), ...newTxs];
+                        saveDemoDB(demo);
+                        showToast('Simulasi ACC Admin berhasil! Dana Rp 150.000 telah dicatat.', 'success');
                       }}
                       className="w-full bg-amber-100 text-amber-800 font-bold py-3 rounded-xl text-xs flex justify-center items-center gap-2 hover:bg-amber-200 transition"
                     >
@@ -752,7 +918,7 @@
 
                   <div className="bg-green-50 p-5 rounded-2xl border border-green-100 mb-8 text-center relative overflow-hidden">
                     <p className="text-xs text-green-700 font-bold mb-1 relative z-10">TRANSFER NOMINAL INI (KODE UNIK)</p>
-                    <p className="text-4xl font-black text-slate-900 relative z-10">{formatRupiah(user?.transfer_amount || 100000)}</p>
+                    <p className="text-4xl font-black text-slate-900 relative z-10">{formatRupiah(user?.transfer_amount || REGISTRATION_FEE)}</p>
                     <p className="text-[10px] text-red-500 font-bold mt-2 animate-pulse relative z-10 uppercase tracking-wide">Harap transfer tepat sesuai nominal di atas!</p>
                   </div>
 
@@ -883,6 +1049,98 @@
                           </div>
                       </div>
 
+                      {/* RIWAYAT TERIMA TRANSFER (KOMISI Rp 25.000 DARI MEMBER) */}
+                      <div className="bg-white rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden mt-5">
+                          <div className="bg-green-50/70 px-4 py-3 border-b border-green-100 flex items-center justify-between">
+                              <h3 className="font-bold text-green-900 text-sm flex items-center gap-2">
+                                  <i className="fas fa-arrow-down-left text-green-600"></i>
+                                  <i className="fas fa-coins text-green-600"></i>
+                                  Riwayat Terima Transfer
+                              </h3>
+                              <span className="text-[10px] font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded-full">
+                                  {incomingTxs.length} Masuk
+                              </span>
+                          </div>
+                          <div className="divide-y divide-slate-50 max-h-64 overflow-y-auto custom-scroll">
+                              {incomingTxs.length === 0 ? (
+                                  <p className="p-5 text-center text-xs text-slate-400 font-medium">
+                                      Belum ada riwayat transfer komisi masuk (Rp 25.000) dari member baru.
+                                  </p>
+                              ) : incomingTxs.map((tx, idx) => {
+                                  const senderName = tx.from_user_name || findUserName(tx.from_user_id) || 'Member';
+                                  return (
+                                      <div key={tx.id || idx} className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition">
+                                          <div className="flex items-center gap-3 min-w-0">
+                                              <div className="w-9 h-9 bg-green-100 text-green-700 rounded-xl flex items-center justify-center shrink-0 text-xs font-black">
+                                                  L{tx.level || '-'}
+                                              </div>
+                                              <div className="min-w-0">
+                                                  <p className="text-xs font-bold text-slate-800 truncate">Dari: {senderName}</p>
+                                                  <p className="text-[10px] text-slate-500 font-medium">
+                                                      Komisi Level {tx.level || '-'} • {tx.created_at || '-'}
+                                                  </p>
+                                              </div>
+                                          </div>
+                                          <span className="text-xs font-black text-green-700 whitespace-nowrap shrink-0">
+                                              +{formatRupiah(tx.amount)}
+                                          </span>
+                                      </div>
+                                  );
+                              })}
+                          </div>
+                      </div>
+
+                      {/* RIWAYAT DISTRIBUSI DANA PENDAFTARAN Rp 150.000 (MEMBER BARU) */}
+                      <div className="bg-white rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
+                          <div className="bg-blue-50/70 px-4 py-3 border-b border-blue-100 flex items-center justify-between">
+                              <h3 className="font-bold text-blue-900 text-sm flex items-center gap-2">
+                                  <i className="fas fa-receipt text-blue-600"></i>
+                                  Pembagian Dana Pendaftaran
+                              </h3>
+                              <span className="text-[10px] font-bold bg-blue-100 text-blue-700 px-2 py-0.5 rounded-full">
+                                  {formatRupiah(REGISTRATION_FEE)}
+                              </span>
+                          </div>
+                          <div className="divide-y divide-slate-50">
+                              {outgoingTxs.length === 0 ? (
+                                  <p className="p-5 text-center text-xs text-slate-400 font-medium">
+                                      Belum ada catatan pembagian dana pendaftaran Anda.
+                                  </p>
+                              ) : (
+                                  <>
+                                      {outgoingTxs.map((tx, idx) => {
+                                          const isAdminTx = Number(tx.level) === 0 || String(tx.user_id || '').toUpperCase() === 'ADMIN';
+                                          const recipientName = isAdminTx
+                                              ? 'Admin Pengelola'
+                                              : (tx.to_user_name || findUserName(tx.user_id) || 'Upline');
+                                          return (
+                                              <div key={tx.id || idx} className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition">
+                                                  <div className="flex items-center gap-3 min-w-0">
+                                                      <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 text-[10px] font-black ${isAdminTx ? 'bg-slate-900 text-white' : 'bg-blue-100 text-blue-700'}`}>
+                                                          {isAdminTx ? <i className="fas fa-shield-alt"></i> : `L${tx.level}`}
+                                                      </div>
+                                                      <div className="min-w-0">
+                                                          <p className="text-xs font-bold text-slate-800 truncate">{recipientName}</p>
+                                                          <p className="text-[10px] text-slate-500 font-medium">
+                                                              {isAdminTx ? 'Pengelola Sistem' : `Upline Level ${tx.level}`} • {tx.created_at || '-'}
+                                                          </p>
+                                                      </div>
+                                                  </div>
+                                                  <span className={`text-xs font-black whitespace-nowrap shrink-0 ${isAdminTx ? 'text-slate-800' : 'text-blue-700'}`}>
+                                                      {formatRupiah(tx.amount)}
+                                                  </span>
+                                              </div>
+                                          );
+                                      })}
+                                      <div className="px-4 py-3 bg-slate-50 flex items-center justify-between">
+                                          <span className="text-[11px] font-bold text-slate-600 uppercase tracking-wide">Total Disalurkan</span>
+                                          <span className="text-sm font-black text-slate-900">{formatRupiah(totalOutgoingAmount)}</span>
+                                      </div>
+                                  </>
+                              )}
+                          </div>
+                      </div>
+
                       <div className="mt-5">
                         <button onClick={() => setIsWorkflowModalOpen(true)} className="w-full bg-[#f8fafc] border border-slate-200 p-4 rounded-[1.25rem] flex items-center justify-between hover:bg-slate-100 transition">
                           <div className="flex items-center gap-3">
@@ -909,6 +1167,71 @@
                            <p className="font-bold text-green-700">{String(user?.parent_id).toUpperCase() === 'ADMIN' ? 'ADMIN PENGELOLA' : user?.parent_id}</p>
                         </div>
                         <div className="w-10 h-10 bg-green-50 rounded-full flex items-center justify-center text-green-600"><i className="fas fa-sitemap"></i></div>
+                      </div>
+
+                      {/* DAFTAR 4 NAMA UPLINE YANG BERHAK MENDAPAT TRANSFERAN */}
+                      <div className="bg-white rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
+                          <div className="bg-green-50/70 px-5 py-3 border-b border-green-100 flex items-center justify-between">
+                              <h3 className="font-bold text-green-900 text-sm flex items-center gap-2">
+                                  <i className="fas fa-hand-holding-usd text-green-600"></i> 4 Penerima Transfer (Upline)
+                              </h3>
+                              <span className="text-[10px] font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded-full">
+                                  {uplineChain.length} / {MAX_UPLINE_LEVELS}
+                              </span>
+                          </div>
+                          <div className="px-5 py-2.5 bg-slate-50/50 border-b border-slate-100">
+                              <p className="text-[10px] text-slate-500 font-medium leading-relaxed">
+                                  Menampilkan <strong>{uplineChain.length}</strong> dari maks. 4 nama upline di atas Anda yang berhak menerima transfer <strong>{formatRupiah(UPLINE_COMMISSION)}</strong> (aktif), sisanya masuk ke <strong>Admin Pengelola</strong>.
+                              </p>
+                          </div>
+                          <div className="divide-y divide-slate-50">
+                              {uplineChain.length === 0 ? (
+                                  <p className="p-5 text-center text-xs text-slate-400 font-medium">
+                                      Belum ada upline member di atas Anda (mendaftar langsung di bawah Admin Pengelola).
+                                  </p>
+                              ) : uplineChain.map((up) => {
+                                  const isUpActive = String(up.status).toUpperCase() === 'ACTIVE';
+                                  return (
+                                      <div key={up.id} className="p-4 flex items-center justify-between gap-3 hover:bg-slate-50/50 transition">
+                                          <div className="flex items-center gap-3 min-w-0">
+                                              <div className="w-9 h-9 bg-green-100 text-green-700 rounded-full flex items-center justify-center font-black text-xs border border-green-200 shrink-0">
+                                                  L{up.level}
+                                              </div>
+                                              <div className="min-w-0">
+                                                  <p className="font-bold text-slate-800 text-sm truncate">{up.name}</p>
+                                                  <div className="flex items-center gap-1.5 mt-0.5">
+                                                      <span className="text-[10px] text-slate-500 font-medium">Level {up.level}</span>
+                                                      <span className={`px-1.5 py-0.5 text-[8px] font-bold rounded ${isUpActive ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
+                                                          {up.status}
+                                                      </span>
+                                                  </div>
+                                              </div>
+                                          </div>
+                                          <div className="text-right shrink-0">
+                                              <p className={`text-xs font-black ${isUpActive ? 'text-green-700' : 'text-slate-400'}`}>
+                                                  {isUpActive ? formatRupiah(up.amount) : 'Rp 0'}
+                                              </p>
+                                              {!isUpActive && <p className="text-[8px] text-orange-600 font-bold">Non-aktif</p>}
+                                          </div>
+                                      </div>
+                                  );
+                              })}
+                              {/* Baris Admin Pengelola */}
+                              <div className="p-4 flex items-center justify-between gap-3 bg-slate-50/80">
+                                  <div className="flex items-center gap-3 min-w-0">
+                                      <div className="w-9 h-9 bg-slate-900 text-white rounded-full flex items-center justify-center text-xs shrink-0">
+                                          <i className="fas fa-shield-alt"></i>
+                                      </div>
+                                      <div className="min-w-0">
+                                          <p className="font-bold text-slate-900 text-sm">Admin Pengelola</p>
+                                          <p className="text-[10px] text-slate-500 font-medium">Sisa dana pendaftaran Rp 150.000</p>
+                                      </div>
+                                  </div>
+                                  <span className="text-xs font-black text-slate-900 shrink-0">
+                                      {formatRupiah(estimatedAdminShare)}
+                                  </span>
+                              </div>
+                          </div>
                       </div>
 
                       <div className="bg-white rounded-2xl shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
