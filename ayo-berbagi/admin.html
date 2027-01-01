@@ -42,13 +42,30 @@
         // =======================================================================
         // KONFIGURASI FIREBASE DINAMIS DARI VERCEL ENV (/api/firebase-config)
         // API Key TIDAK diletakkan di frontend demi keamanan.
-        // Jika di-host terpisah dari Vercel, ganti dengan URL lengkap:
-        // contoh: "https://nama-project-anda.vercel.app/api/firebase-config"
         // =======================================================================
-        const FIREBASE_CONFIG_ENDPOINT = "/api/firebase-config";
+        const DEFAULT_FIREBASE_ENDPOINT = "/api/firebase-config";
+
+        const getFirebaseEndpoint = () => {
+            try {
+                const params = new URLSearchParams(window.location.search);
+                const apiParam = params.get('api');
+                if (apiParam) {
+                    const clean = apiParam.replace(/\/$/, '');
+                    return clean.endsWith('/api/firebase-config') ? clean : `${clean}/api/firebase-config`;
+                }
+                const saved = sessionStorage.getItem('ayo_berbagi_api_endpoint');
+                if (saved) return saved;
+            } catch (e) {}
+            return DEFAULT_FIREBASE_ENDPOINT;
+        };
 
         let db = null;
         let firebaseInitPromise = null;
+
+        const resetFirebaseConnection = () => {
+            db = null;
+            firebaseInitPromise = null;
+        };
 
         const initFirebase = async () => {
             if (db) return db;
@@ -57,19 +74,32 @@
             }
             if (!firebaseInitPromise) {
                 firebaseInitPromise = (async () => {
-                    const response = await fetch(FIREBASE_CONFIG_ENDPOINT);
-                    if (!response.ok) {
-                        throw new Error("Gagal mengambil konfigurasi Firebase dari server Vercel (/api/firebase-config).");
+                    try {
+                        const endpoint = getFirebaseEndpoint();
+                        const response = await fetch(endpoint, { cache: 'no-store' });
+                        const contentType = response.headers.get('content-type') || '';
+
+                        if (!response.ok) {
+                            throw new Error(`Endpoint ${endpoint} merespons error HTTP ${response.status}. Pastikan file api/firebase-config.js sudah ter-deploy di Vercel.`);
+                        }
+                        if (!contentType.includes('application/json')) {
+                            throw new Error(`Endpoint ${endpoint} tidak mengembalikan JSON. Pastikan Root Directory Vercel sudah benar atau masukkan URL Vercel Anda di bawah.`);
+                        }
+
+                        const config = await response.json();
+                        if (!config.apiKey || !config.projectId) {
+                            throw new Error("Konfigurasi Firebase di Environment Variables Vercel belum lengkap.");
+                        }
+                        if (!window.firebase.apps.length) {
+                            window.firebase.initializeApp(config);
+                        }
+                        db = window.firebase.firestore();
+                        return db;
+                    } catch (err) {
+                        // Reset promise agar tombol Refresh / Hubungkan Ulang bisa mencoba lagi
+                        firebaseInitPromise = null;
+                        throw err;
                     }
-                    const config = await response.json();
-                    if (!config.apiKey || !config.projectId) {
-                        throw new Error("Konfigurasi Firebase di Environment Variables Vercel belum lengkap.");
-                    }
-                    if (!window.firebase.apps.length) {
-                        window.firebase.initializeApp(config);
-                    }
-                    db = window.firebase.firestore();
-                    return db;
                 })();
             }
             return firebaseInitPromise;
@@ -156,7 +186,34 @@
             const [toastMessage, setToastMessage] = useState(null);
             const [isSyncing, setIsSyncing] = useState(true);
             const [isRealtimeConnected, setIsRealtimeConnected] = useState(false);
+            const [connectionError, setConnectionError] = useState('');
+            const [customApiInput, setCustomApiInput] = useState(() => {
+                try {
+                    return sessionStorage.getItem('ayo_berbagi_api_endpoint') || '';
+                } catch (e) {
+                    return '';
+                }
+            });
+            const [reconnectTick, setReconnectTick] = useState(0);
             const settingsLoadedRef = useRef(false);
+
+            const handleSaveCustomEndpoint = (e) => {
+                e.preventDefault();
+                const raw = customApiInput.trim().replace(/\/$/, '');
+                try {
+                    if (raw) {
+                        const normalized = raw.endsWith('/api/firebase-config') ? raw : `${raw}/api/firebase-config`;
+                        sessionStorage.setItem('ayo_berbagi_api_endpoint', normalized);
+                        setCustomApiInput(normalized);
+                    } else {
+                        sessionStorage.removeItem('ayo_berbagi_api_endpoint');
+                    }
+                } catch (err) {}
+                resetFirebaseConnection();
+                setConnectionError('');
+                setReconnectTick(t => t + 1);
+                showToast('Mencoba menghubungkan ke server Vercel...');
+            };
 
             const handleAdminLogin = (e) => {
                 e.preventDefault();
@@ -232,6 +289,7 @@
 
                 const setupRealtime = async () => {
                     setIsSyncing(true);
+                    setConnectionError('');
                     try {
                         const firestore = await initFirebase();
                         if (!isMounted) return;
@@ -244,10 +302,16 @@
                                     .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
                                 setUsers(list);
                                 setIsRealtimeConnected(true);
+                                setConnectionError('');
                                 setIsSyncing(false);
                             },
                             (err) => {
-                                showToast('Error Realtime Users: ' + err.message, 'error');
+                                const msg = err.code === 'permission-denied'
+                                    ? 'Akses Firestore ditolak (Permission Denied). Periksa Firestore Rules di Firebase Console.'
+                                    : 'Error Realtime Users: ' + err.message;
+                                setConnectionError(msg);
+                                setIsRealtimeConnected(false);
+                                showToast(msg, 'error');
                                 setIsSyncing(false);
                             }
                         );
@@ -286,7 +350,10 @@
                         unsubscribers = [unsubUsers, unsubTxs, unsubWds, unsubSets];
                     } catch (e) {
                         if (isMounted) {
-                            showToast('Error Firebase: ' + (e.message || String(e)), 'error');
+                            const msg = e.message || String(e);
+                            setConnectionError(msg);
+                            setIsRealtimeConnected(false);
+                            showToast('Error Firebase: ' + msg, 'error');
                             setIsSyncing(false);
                         }
                     }
@@ -298,13 +365,15 @@
                     isMounted = false;
                     unsubscribers.forEach(unsub => typeof unsub === 'function' && unsub());
                 };
-            }, [isAuthenticated]);
+            }, [isAuthenticated, reconnectTick]);
 
             const fetchData = async () => {
                 setIsSyncing(true);
+                setConnectionError('');
                 try {
                     const data = await runBackend('getAllData');
                     if (!data || !data.users) {
+                        setConnectionError("Gagal membaca database Firebase.");
                         showToast("Peringatan: Gagal membaca database Firebase.", 'error');
                         setIsSyncing(false);
                         return;
@@ -317,7 +386,10 @@
                     setIsRealtimeConnected(true);
                     setIsSyncing(false);
                 } catch (e) {
-                    showToast('Error Database: ' + (e.message || String(e)), 'error');
+                    const msg = e.message || String(e);
+                    setConnectionError(msg);
+                    setIsRealtimeConnected(false);
+                    showToast('Error Database: ' + msg, 'error');
                     setIsSyncing(false);
                 }
             };
@@ -649,12 +721,19 @@
                                 <span className="flex items-center gap-3"><Icon name="wallet" className="w-5 h-5" /> Tarik Dana</span>
                                 {pendingWdCount > 0 && <span className="bg-rose-500 text-white text-xs px-2 py-0.5 rounded-full">{pendingWdCount}</span>}
                             </button>
-                            <button onClick={() => setActiveTab('settings')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl font-bold text-sm transition ${activeTab === 'settings' ? 'bg-slate-100 text-slate-900' : 'text-slate-500 hover:bg-slate-50'}`}>
+                            <button onClick={() => setActiveTab('settings')} className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl font-bold text-sm transition ${activeTab === 'settings' ? 'bg-slate-100 text-slate-800' : 'text-slate-500 hover:bg-slate-50'}`}>
                                 <Icon name="settings" className="w-5 h-5" /> Pengaturan
                             </button>
                         </nav>
-
-                        <div className="p-4 border-t border-slate-100">
+                        <div className="p-4 border-t border-slate-100 space-y-2">
+                            <a
+                                href={officialUrlInput && officialUrlInput.trim() !== '' ? officialUrlInput : '/'}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="w-full flex items-center justify-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs text-green-700 bg-green-50 hover:bg-green-100 transition"
+                            >
+                                <Icon name="external-link" className="w-4 h-4" /> Buka Web Utama
+                            </a>
                             <button onClick={handleAdminLogout} className="w-full flex items-center justify-center gap-2 px-4 py-3 rounded-xl font-bold text-sm text-rose-600 bg-rose-50 hover:bg-rose-100 transition">
                                 <Icon name="log-out" className="w-4 h-4" /> Keluar Admin
                             </button>
@@ -690,6 +769,46 @@
 
                         {/* MAIN CONTENT AREA */}
                         <main className="flex-1 overflow-y-auto p-4 md:p-8 custom-scroll bg-slate-50 pb-24 md:pb-8">
+                            {/* BANNER DIAGNOSTIK KONEKSI JIKA TERPUTUS */}
+                            {!isRealtimeConnected && !isSyncing && (
+                                <div className="max-w-5xl mx-auto mb-6 bg-amber-50 border border-amber-200 rounded-2xl p-5 shadow-sm animate-fade-in">
+                                    <div className="flex flex-col md:flex-row md:items-start justify-between gap-4">
+                                        <div className="flex items-start gap-3">
+                                            <div className="p-2.5 bg-amber-100 text-amber-700 rounded-xl shrink-0">
+                                                <Icon name="wifi-off" className="w-5 h-5" />
+                                            </div>
+                                            <div>
+                                                <h4 className="font-bold text-amber-900 text-sm">Panel Admin Belum Terhubung ke Firebase</h4>
+                                                <p className="text-xs text-amber-800 mt-1 leading-relaxed">
+                                                    {connectionError || 'Gagal menjangkau endpoint /api/firebase-config pada domain saat ini.'}
+                                                </p>
+                                            </div>
+                                        </div>
+                                        <button
+                                            onClick={() => { resetFirebaseConnection(); setReconnectTick(t => t + 1); }}
+                                            className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl transition shrink-0 flex items-center justify-center gap-1.5"
+                                        >
+                                            <Icon name="refresh-cw" className="w-3.5 h-3.5" /> Hubungkan Ulang
+                                        </button>
+                                    </div>
+                                    <form onSubmit={handleSaveCustomEndpoint} className="mt-4 pt-4 border-t border-amber-200/70 flex flex-col sm:flex-row gap-2">
+                                        <input
+                                            type="text"
+                                            value={customApiInput}
+                                            onChange={(e) => setCustomApiInput(e.target.value)}
+                                            placeholder="Masukkan URL Vercel Anda (contoh: https://nama-project.vercel.app)"
+                                            className="flex-1 px-3.5 py-2.5 bg-white border border-amber-300 rounded-xl text-xs font-mono text-slate-700 outline-none focus:ring-2 focus:ring-amber-500"
+                                        />
+                                        <button
+                                            type="submit"
+                                            className="px-4 py-2.5 bg-slate-900 hover:bg-black text-white text-xs font-bold rounded-xl transition shrink-0"
+                                        >
+                                            Hubungkan Server
+                                        </button>
+                                    </form>
+                                </div>
+                            )}
+
                             {/* TAB: DASHBOARD */}
                             {activeTab === 'dashboard' && (
                                 <div className="max-w-5xl mx-auto space-y-4 md:space-y-6 animate-fade-in">
