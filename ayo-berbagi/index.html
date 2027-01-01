@@ -45,6 +45,8 @@
     const REGISTRATION_FEE = 150000;
     const UPLINE_COMMISSION = 25000; // DIPATENKAN Rp 25.000 per penerima
     const MAX_UPLINE_LEVELS = 4;
+    const MIN_WD_AMOUNT = 50000;
+    const WD_ADMIN_FEE = 2500;
 
     // Kunci penyimpanan sesi member agar tidak kembali ke halaman login saat di-refresh
     const SESSION_STORAGE_KEY = "ayo_berbagi_member_session_v1";
@@ -720,22 +722,24 @@
       const handleWithdraw = async (e) => {
           e.preventDefault();
           const wdAmount = Number(withdrawForm.amount);
-          if (wdAmount < 80000) { showToast('Minimal penarikan Rp 80.000', 'error'); return; }
+          if (wdAmount < MIN_WD_AMOUNT) { showToast(`Minimal penarikan ${formatRupiah(MIN_WD_AMOUNT)}`, 'error'); return; }
           if (wdAmount > Number(user.balance)) { showToast('Saldo tidak cukup!', 'error'); return; }
           if (!withdrawForm.account_name) { showToast('Nama Pemilik wajib diisi!', 'error'); return; }
           
+          const netAmount = Math.max(0, wdAmount - WD_ADMIN_FEE);
           setLoading(true);
           try {
               const newWd = {
                   id: 'WD-' + Date.now(), user_id: user.id, user_name: user.name,
-                  amount: wdAmount, bank_name: withdrawForm.bank_name,
+                  amount: wdAmount, admin_fee: WD_ADMIN_FEE, net_amount: netAmount,
+                  bank_name: withdrawForm.bank_name,
                   account_number: withdrawForm.account_number, account_name: withdrawForm.account_name, 
                   status: 'PENDING', created_at: new Date().toISOString().replace('T', ' ').substring(0, 16)
               };
               const newBalance = Number(user.balance) - wdAmount;
               await runBackend('saveNewWithdrawal', newWd);
               await runBackend('updateUser', user.id, { balance: newBalance });
-              showToast('Penarikan berhasil diajukan!');
+              showToast(`Penarikan diajukan! Diterima bersih ${formatRupiah(netAmount)} (admin ${formatRupiah(WD_ADMIN_FEE)}).`);
               setWithdrawForm({ amount: '', bank_name: '', account_number: '', account_name: '' });
           } catch(err) { showToast('Gagal memproses penarikan', 'error'); }
           setLoading(false);
@@ -792,6 +796,27 @@
               showToast('Link referral berhasil disalin!', 'success');
           } catch (err) {
               showToast('Gagal menyalin link. Silakan salin secara manual.', 'error');
+          }
+      };
+
+      const handleCopyWorkflowInfo = () => {
+          const textToCopy = adminSettings['app_workflow_info'] || '';
+          if (!textToCopy.trim()) {
+              showToast('Teks panduan/promosi belum tersedia.', 'error');
+              return;
+          }
+          try {
+              const tempInput = document.createElement('textarea');
+              tempInput.value = textToCopy;
+              tempInput.style.position = 'fixed';
+              tempInput.style.opacity = '0';
+              document.body.appendChild(tempInput);
+              tempInput.select();
+              document.execCommand('copy');
+              document.body.removeChild(tempInput);
+              showToast('Teks berhasil disalin! Siap dibagikan ke grup WhatsApp.', 'success');
+          } catch (err) {
+              showToast('Gagal menyalin teks. Silakan salin secara manual.', 'error');
           }
       };
 
@@ -1287,17 +1312,52 @@
                           </div>
                       </div>
 
-                      <div className="mt-5">
-                        <button onClick={() => setIsWorkflowModalOpen(true)} className="w-full bg-[#f8fafc] border border-slate-200 p-4 rounded-[1.25rem] flex items-center justify-between hover:bg-slate-100 transition">
-                          <div className="flex items-center gap-3">
-                              <div className="w-10 h-10 bg-green-100 rounded-full flex items-center justify-center text-green-700"><i className="fas fa-book-open text-sm"></i></div>
-                              <div className="text-left">
-                                  <p className="text-sm font-bold text-slate-800">Pelajari Cara Kerja</p>
-                                  <p className="text-[10px] text-slate-500">Baca panduan sistem komisi lengkap</p>
+                      {/* RIWAYAT WITHDRAW / PENARIKAN DANA */}
+                      <div className="bg-white rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
+                          <div className="bg-rose-50/70 px-4 py-3 border-b border-rose-100 flex items-center justify-between">
+                              <h3 className="font-bold text-rose-900 text-sm flex items-center gap-2">
+                                  <i className="fas fa-wallet text-rose-600"></i>
+                                  Riwayat Withdraw
+                              </h3>
+                              <div className="flex items-center gap-2">
+                                  <span className="text-[10px] font-bold bg-rose-100 text-rose-700 px-2 py-0.5 rounded-full">
+                                      {wdHistory.length} Trans.
+                                  </span>
+                                  <button onClick={() => setActiveTab('withdraw')} className="text-[10px] font-bold text-blue-600 hover:underline">
+                                      Tarik Dana
+                                  </button>
                               </div>
                           </div>
-                          <i className="fas fa-chevron-right text-slate-400 text-xs"></i>
-                        </button>
+                          <div className="divide-y divide-slate-50 max-h-64 overflow-y-auto custom-scroll">
+                              {wdHistory.length === 0 ? (
+                                  <p className="p-5 text-center text-xs text-slate-400 font-medium">
+                                      Belum ada riwayat penarikan dana (withdraw).
+                                  </p>
+                              ) : wdHistory.map((wd, idx) => {
+                                  const isApproved = String(wd.status).toUpperCase() === 'APPROVED';
+                                  const hasAdminFee = wd.admin_fee !== undefined && wd.admin_fee !== null;
+                                  const netReceived = wd.net_amount !== undefined && wd.net_amount !== null ? Number(wd.net_amount) : Number(wd.amount);
+                                  return (
+                                      <div key={wd.id || idx} className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition">
+                                          <div className="min-w-0">
+                                              <p className="text-xs font-bold text-slate-800">{formatRupiah(wd.amount)}</p>
+                                              {hasAdminFee && (
+                                                  <p className="text-[10px] text-green-700 font-bold mt-0.5">
+                                                      Bersih: {formatRupiah(netReceived)} <span className="text-slate-400 font-medium">(Admin {formatRupiah(wd.admin_fee)})</span>
+                                                  </p>
+                                              )}
+                                              <p className="text-[10px] text-slate-500 font-medium truncate mt-0.5">
+                                                  {wd.bank_name} - {wd.account_number}
+                                              </p>
+                                              <p className="text-[9px] text-slate-400 mt-0.5">{wd.created_at || '-'}</p>
+                                          </div>
+                                          <span className={`px-2 py-1 text-[9px] font-bold rounded-md shrink-0 ${isApproved ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
+                                              {isApproved ? 'SELESAI' : wd.status}
+                                          </span>
+                                      </div>
+                                  );
+                              })}
+                          </div>
                       </div>
                   </div>
               )}
@@ -1450,10 +1510,20 @@
                           <h3 className="font-bold text-slate-800 mb-4 flex items-center gap-2 text-sm"><i className="fas fa-money-bill-wave text-green-600"></i> Form Penarikan</h3>
                           <form onSubmit={handleWithdraw} className="space-y-4">
                               <div>
-                                  <label className="block text-xs font-semibold text-slate-600 mb-1">Nominal (Min. Rp 80.000)</label>
+                                  <label className="block text-xs font-semibold text-slate-600 mb-1">Nominal (Min. Rp 50.000 • Biaya Admin Rp 2.500)</label>
                                   <div className="relative">
                                       <span className="absolute inset-y-0 left-0 pl-4 flex items-center font-bold text-slate-400 text-sm">Rp</span>
-                                      <input type="number" required min="80000" max={user?.balance || 0} className="w-full pl-10 pr-4 py-3 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500 outline-none bg-slate-50 text-sm" placeholder="80000" value={withdrawForm.amount} onChange={e => setWithdrawForm({...withdrawForm, amount: e.target.value})} />
+                                      <input type="number" required min="50000" max={user?.balance || 0} className="w-full pl-10 pr-4 py-3 border border-slate-200 rounded-xl focus:ring-2 focus:ring-green-500 focus:border-green-500 outline-none bg-slate-50 text-sm" placeholder="50000" value={withdrawForm.amount} onChange={e => setWithdrawForm({...withdrawForm, amount: e.target.value})} />
+                                  </div>
+                                  <div className="mt-2.5 bg-slate-50 border border-slate-200 rounded-xl p-3 space-y-1 text-[11px]">
+                                      <div className="flex justify-between text-slate-500 font-medium">
+                                          <span>Potongan Biaya Admin</span>
+                                          <span className="font-bold text-rose-600">- {formatRupiah(WD_ADMIN_FEE)}</span>
+                                      </div>
+                                      <div className="flex justify-between text-slate-800 font-bold pt-1 border-t border-slate-200">
+                                          <span>Estimasi Diterima Bersih</span>
+                                          <span className="text-green-700">{formatRupiah(Math.max(0, (Number(withdrawForm.amount) || 0) - WD_ADMIN_FEE))}</span>
+                                      </div>
                                   </div>
                               </div>
                               <div className="grid grid-cols-2 gap-3">
@@ -1484,18 +1554,27 @@
                           <div className="divide-y divide-slate-50">
                               {wdHistory.length === 0 ? (
                                   <p className="p-6 text-center text-sm text-slate-400 font-medium">Belum ada riwayat penarikan.</p>
-                              ) : wdHistory.map(wd => (
-                                  <div key={wd.id} className="p-4 flex items-center justify-between">
+                              ) : wdHistory.map(wd => {
+                                  const hasAdminFee = wd.admin_fee !== undefined && wd.admin_fee !== null;
+                                  const netReceived = wd.net_amount !== undefined && wd.net_amount !== null ? Number(wd.net_amount) : Number(wd.amount);
+                                  return (
+                                  <div key={wd.id} className="p-4 flex items-center justify-between gap-2">
                                       <div>
                                           <p className="font-bold text-slate-800 text-sm">{formatRupiah(wd.amount)}</p>
+                                          {hasAdminFee && (
+                                              <p className="text-[10px] text-green-700 font-bold mt-0.5">
+                                                  Diterima: {formatRupiah(netReceived)} <span className="text-slate-400 font-medium">(Admin {formatRupiah(wd.admin_fee)})</span>
+                                              </p>
+                                          )}
                                           <p className="text-[10px] text-slate-500 font-medium mt-0.5">{wd.bank_name} - {wd.account_number}</p>
                                           <p className="text-[9px] text-slate-400 mt-1">{wd.created_at}</p>
                                       </div>
-                                      <span className={`px-2 py-1 text-[9px] font-bold rounded-md ${String(wd.status).toUpperCase() === 'PENDING' ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700'}`}>
+                                      <span className={`px-2 py-1 text-[9px] font-bold rounded-md shrink-0 ${String(wd.status).toUpperCase() === 'PENDING' ? 'bg-orange-100 text-orange-700' : 'bg-green-100 text-green-700'}`}>
                                           {wd.status}
                                       </span>
                                   </div>
-                              ))}
+                                  );
+                              })}
                           </div>
                       </div>
                   </div>
@@ -1532,7 +1611,18 @@
                               </div>
                           </div>
 
-                          <button onClick={logout} className="w-full mt-6 bg-red-50 text-red-500 font-bold py-3 rounded-xl hover:bg-red-100 transition flex items-center justify-center gap-2 text-sm">
+                          <button onClick={() => setIsWorkflowModalOpen(true)} className="w-full mt-4 bg-[#f8fafc] border border-slate-200 p-4 rounded-xl flex items-center justify-between hover:bg-slate-100 transition text-left">
+                              <div className="flex items-center gap-3">
+                                  <div className="w-10 h-10 bg-green-100 rounded-full flex items-center justify-center text-green-700 shrink-0"><i className="fas fa-book-open text-sm"></i></div>
+                                  <div>
+                                      <p className="text-sm font-bold text-slate-800">Pelajari Cara Kerja</p>
+                                      <p className="text-[10px] text-slate-500">Baca panduan & salin teks promosi ke WA</p>
+                                  </div>
+                              </div>
+                              <i className="fas fa-chevron-right text-slate-400 text-xs"></i>
+                          </button>
+
+                          <button onClick={logout} className="w-full mt-4 bg-red-50 text-red-500 font-bold py-3 rounded-xl hover:bg-red-100 transition flex items-center justify-center gap-2 text-sm">
                               <i className="fas fa-sign-out-alt"></i> Keluar
                           </button>
                       </div>
@@ -1608,8 +1698,13 @@
                       <div className="p-6 overflow-y-auto custom-scroll flex-1 whitespace-pre-wrap text-sm text-slate-600 leading-relaxed font-medium">
                           {adminSettings['app_workflow_info'] || "Panduan belum tersedia."}
                       </div>
-                      <div className="p-5 border-t border-slate-100 shrink-0 bg-slate-50 rounded-b-3xl">
-                          <button onClick={() => setIsWorkflowModalOpen(false)} className="w-full bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 shadow-sm transition">Saya Mengerti</button>
+                      <div className="p-5 border-t border-slate-100 shrink-0 bg-slate-50 rounded-b-3xl flex gap-2.5">
+                          <button onClick={handleCopyWorkflowInfo} className="flex-1 bg-[#25D366] text-white font-bold py-3.5 rounded-xl hover:opacity-90 shadow-sm transition flex items-center justify-center gap-2 text-sm">
+                              <i className="fas fa-copy"></i> Salin Teks
+                          </button>
+                          <button onClick={() => setIsWorkflowModalOpen(false)} className="flex-1 bg-blue-600 text-white font-bold py-3.5 rounded-xl hover:bg-blue-700 shadow-sm transition text-sm">
+                              Saya Mengerti
+                          </button>
                       </div>
                   </div>
               </div>
