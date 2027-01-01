@@ -32,7 +32,7 @@
   <div id="root"></div>
 
   <script type="text/babel">
-    const { useState, useEffect } = React;
+    const { useState, useEffect, useRef } = React;
 
     // =======================================================================
     // KONFIGURASI FIREBASE DINAMIS DARI VERCEL ENV (/api/firebase-config)
@@ -43,8 +43,41 @@
     const FIREBASE_CONFIG_ENDPOINT = "/api/firebase-config";
 
     const REGISTRATION_FEE = 150000;
-    const UPLINE_COMMISSION = 25000;
+    const UPLINE_COMMISSION = 25000; // DIPATENKAN Rp 25.000 per penerima
     const MAX_UPLINE_LEVELS = 4;
+
+    // Kunci penyimpanan sesi member agar tidak kembali ke halaman login saat di-refresh
+    const SESSION_STORAGE_KEY = "ayo_berbagi_member_session_v1";
+
+    const loadSavedSession = () => {
+      try {
+        const raw = localStorage.getItem(SESSION_STORAGE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.user && parsed.user.id) return parsed;
+      } catch (e) {}
+      return null;
+    };
+
+    const saveSession = (userData, viewName, tabName) => {
+      try {
+        if (!userData || !userData.id) {
+          localStorage.removeItem(SESSION_STORAGE_KEY);
+          return;
+        }
+        localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({
+          user: userData,
+          view: viewName || 'dashboard',
+          activeTab: tabName || 'beranda'
+        }));
+      } catch (e) {}
+    };
+
+    const clearSession = () => {
+      try {
+        localStorage.removeItem(SESSION_STORAGE_KEY);
+      } catch (e) {}
+    };
 
     let db = null;
     let isDemoMode = false;
@@ -147,67 +180,98 @@
 
             return { users, transactions, withdrawals, settings };
         },
-        saveNewUser: async (userData) => {
+        saveNewUser: async (newUser) => {
             const firestore = await initFirebase();
             if (!firestore || isDemoMode) {
                 const demo = getDemoDB();
-                demo.users.push(userData);
+                demo.users = [...(demo.users || []), newUser];
                 saveDemoDB(demo);
                 return { success: true };
             }
-            await firestore.collection('users').doc(String(userData.id)).set(userData);
+            await firestore.collection('users').doc(String(newUser.id)).set(newUser);
             return { success: true };
         },
         updateUser: async (id, updateData) => {
             const firestore = await initFirebase();
             if (!firestore || isDemoMode) {
                 const demo = getDemoDB();
-                demo.users = demo.users.map(u => String(u.id) === String(id) ? { ...u, ...updateData } : u);
+                demo.users = (demo.users || []).map(u =>
+                    String(u.id) === String(id) ? { ...u, ...updateData } : u
+                );
                 saveDemoDB(demo);
                 return { success: true };
             }
             await firestore.collection('users').doc(String(id)).update(updateData);
             return { success: true };
         },
-        saveNewWithdrawal: async (wdData) => {
+        saveNewWithdrawal: async (newWd) => {
             const firestore = await initFirebase();
             if (!firestore || isDemoMode) {
                 const demo = getDemoDB();
-                demo.withdrawals.unshift(wdData);
+                demo.withdrawals = [...(demo.withdrawals || []), newWd];
                 saveDemoDB(demo);
                 return { success: true };
             }
-            await firestore.collection('withdrawals').doc(String(wdData.id)).set(wdData);
+            await firestore.collection('withdrawals').doc(String(newWd.id)).set(newWd);
             return { success: true };
         }
     };
 
-    async function runBackend(functionName, ...args) {
-      try {
-        return await api[functionName](...args);
-      } catch (error) {
-        console.error("FIREBASE ERROR:", error);
-        throw error;
-      }
-    }
+    const runBackend = async (method, ...args) => {
+        try {
+            return await api[method](...args);
+        } catch (error) {
+            throw error;
+        }
+    };
 
-    // Helper: menelusuri maksimal 4 nama upline di atas member
-    const getUplineChain = (currentUser, usersList, maxDepth = MAX_UPLINE_LEVELS) => {
+    // Helper: ambil timestamp pembuatan akun (milidetik) untuk urutan pasti antar pendaftar
+    const getUserTimestamp = (u) => {
+      if (!u) return 0;
+      const match = String(u.id || '').match(/(\d{10,})/);
+      if (match) return Number(match[1]);
+      const parsed = Date.parse(String(u.created_at || '').replace(' ', 'T'));
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+
+    const compareUserOrder = (a, b) => {
+      const ca = String(a?.created_at || '');
+      const cb = String(b?.created_at || '');
+      if (ca && cb && ca !== cb) return ca.localeCompare(cb);
+      const ta = getUserTimestamp(a);
+      const tb = getUserTimestamp(b);
+      if (ta !== tb) return ta - tb;
+      return String(a?.id || '').localeCompare(String(b?.id || ''));
+    };
+
+    // Helper: menentukan maksimal 4 penerima transfer tetap Rp 25.000/orang
+    // Pola:
+    // 1. Jika mendaftar langsung di bawah ADMIN -> 0 penerima (Rp 150.000 penuh ke Admin Pengelola).
+    // 2. Telusuri rantai upline aktif ke atas (parent_id) dari pemilik link hingga UP1.
+    // 3. Jika belum mencapai 4 orang, isi sisa slot dengan member aktif yang mendaftar
+    //    sebelumnya menggunakan 1 link referral yang sama (parent_id sama).
+    //    Contoh:
+    //    - UP1 (via ADMIN) -> [] | Admin Rp 150.000
+    //    - UP2 (via UP1)   -> [UP1] | Admin Rp 125.000
+    //    - UP3 (via UP1)   -> [UP1, UP2] | Admin Rp 100.000
+    //    - Member ke-3 di bawah UP3 (setelah A & B via UP3) -> [UP1, UP3, A, B] | Admin Rp 50.000
+    const getRecipientChain = (currentUser, usersList, maxSlots = MAX_UPLINE_LEVELS) => {
       if (!currentUser || !Array.isArray(usersList)) return [];
-      const chain = [];
+      const sponsorKey = String(currentUser.parent_id || '').trim().toLowerCase();
+      if (!sponsorKey || sponsorKey === 'admin') return [];
+
       const visited = new Set([
-        String(currentUser.id || '').toLowerCase(),
-        String(currentUser.ref_code || '').toLowerCase()
+        String(currentUser.id || '').trim().toLowerCase(),
+        String(currentUser.ref_code || '').trim().toLowerCase()
       ].filter(Boolean));
 
+      // Langkah 1: Telusuri rantai upline aktif (parent_id) ke atas
+      const activeAncestorsBottomUp = [];
       let currParentId = currentUser.parent_id;
 
-      for (let level = 1; level <= maxDepth; level++) {
-        if (!currParentId || String(currParentId).trim() === '' || String(currParentId).trim().toUpperCase() === 'ADMIN') {
-          break;
-        }
+      while (currParentId && activeAncestorsBottomUp.length < maxSlots) {
         const parentKey = String(currParentId).trim().toLowerCase();
-        if (visited.has(parentKey)) break;
+        if (!parentKey || parentKey === 'admin' || visited.has(parentKey)) break;
 
         const parentUser = usersList.find(u =>
           String(u.ref_code || '').trim().toLowerCase() === parentKey ||
@@ -216,24 +280,62 @@
 
         if (!parentUser) break;
 
-        visited.add(String(parentUser.id || '').toLowerCase());
-        visited.add(String(parentUser.ref_code || '').toLowerCase());
+        visited.add(String(parentUser.id || '').trim().toLowerCase());
+        visited.add(String(parentUser.ref_code || '').trim().toLowerCase());
 
-        chain.push({
-          level,
-          id: parentUser.id,
-          name: parentUser.name || parentUser.username || 'Member',
-          username: parentUser.username || '',
-          phone: parentUser.phone || '-',
-          ref_code: parentUser.ref_code || parentUser.id,
-          status: parentUser.status || 'PENDING',
-          amount: UPLINE_COMMISSION
-        });
+        if (String(parentUser.status || '').toUpperCase() === 'ACTIVE') {
+          activeAncestorsBottomUp.push({
+            id: parentUser.id,
+            name: parentUser.name || parentUser.username || 'Member',
+            username: parentUser.username || '',
+            phone: parentUser.phone || '-',
+            ref_code: parentUser.ref_code || parentUser.id,
+            status: parentUser.status || 'ACTIVE',
+            role: activeAncestorsBottomUp.length === 0 ? 'Pemilik Link' : 'Upline Atas',
+            amount: UPLINE_COMMISSION
+          });
+        }
 
         currParentId = parentUser.parent_id;
       }
 
-      return chain;
+      // Urutkan dari paling atas (misal UP1 -> UP3)
+      const orderedAncestors = [...activeAncestorsBottomUp].reverse();
+
+      // Langkah 2: Isi sisa slot (< 4) dari pendaftar aktif sebelumnya pada 1 link referral yang sama
+      const remainingSlots = maxSlots - orderedAncestors.length;
+      let selectedSiblings = [];
+
+      if (remainingSlots > 0) {
+        const eligibleSiblings = usersList
+          .filter(u => {
+            if (!u || String(u.id || '').toLowerCase() === 'admin') return false;
+            const uid = String(u.id || '').trim().toLowerCase();
+            const uref = String(u.ref_code || '').trim().toLowerCase();
+            if (visited.has(uid) || (uref && visited.has(uref))) return false;
+            if (String(u.parent_id || '').trim().toLowerCase() !== sponsorKey) return false;
+            if (String(u.status || '').toUpperCase() !== 'ACTIVE') return false;
+            return compareUserOrder(u, currentUser) < 0;
+          })
+          .sort(compareUserOrder);
+
+        selectedSiblings = eligibleSiblings.slice(-remainingSlots).map(sib => ({
+          id: sib.id,
+          name: sib.name || sib.username || 'Member',
+          username: sib.username || '',
+          phone: sib.phone || '-',
+          ref_code: sib.ref_code || sib.id,
+          status: sib.status || 'ACTIVE',
+          role: 'Upline 1 Link',
+          amount: UPLINE_COMMISSION
+        }));
+      }
+
+      return [...orderedAncestors, ...selectedSiblings].map((item, idx) => ({
+        ...item,
+        level: idx + 1,
+        amount: UPLINE_COMMISSION
+      }));
     };
 
     // Urutkan transaksi distribusi keluar: Level 1, 2, 3, 4 lalu Admin Pengelola (Level 0)
@@ -249,10 +351,12 @@
     // KOMPONEN UTAMA APLIKASI
     // =======================================================================
     function App() {
-      const [view, setView] = useState('login');
-      const [activeTab, setActiveTab] = useState('beranda');
+      const initialSessionRef = useRef(loadSavedSession());
+
+      const [view, setView] = useState(() => initialSessionRef.current?.view || 'login');
+      const [activeTab, setActiveTab] = useState(() => initialSessionRef.current?.activeTab || 'beranda');
       const [loading, setLoading] = useState(false);
-      const [user, setUser] = useState(null);
+      const [user, setUser] = useState(() => initialSessionRef.current?.user || null);
       const [initialCheckDone, setInitialCheckDone] = useState(false);
       const [firebaseReady, setFirebaseReady] = useState(false);
       
@@ -302,7 +406,10 @@
                  const code = Array.isArray(refParam) ? refParam[0] : refParam;
                  setRegisterForm(prev => ({ ...prev, ref_code: code }));
                  setIsRefLocked(true);
-                 setView('register');
+                 // Jangan lempar kembali ke halaman daftar jika sesi login masih tersimpan
+                 if (!initialSessionRef.current) {
+                     setView('register');
+                 }
              }
         };
 
@@ -369,9 +476,16 @@
         };
       }, []);
 
+      // EFEK: Simpan sesi aktif agar saat web/APK di-refresh tetap berada di dashboard & tab terakhir
+      useEffect(() => {
+          if (user && user.id && (view === 'dashboard' || view === 'waiting_approval' || view === 'transfer')) {
+              saveSession(user, view, activeTab);
+          }
+      }, [user, view, activeTab]);
+
       // EFEK REAL-TIME USER, JARINGAN, WITHDRAWALS & RIWAYAT TRANSFER SAAT LOGIN
       useEffect(() => {
-          if (!user || !user.id) return;
+          if (!user || !user.id || !initialCheckDone) return;
           let unsubUser = null;
           let unsubDownlines = null;
           let unsubWds = null;
@@ -418,7 +532,16 @@
 
                   // 1. Real-time Data Akun Sendiri (Otomatis masuk Dashboard saat di-ACC Admin & Saldo update instan!)
                   unsubUser = firestore.collection('users').doc(String(user.id)).onSnapshot((doc) => {
-                      if (!doc.exists) return;
+                      if (!doc.exists) {
+                          if (!doc.metadata || !doc.metadata.fromCache) {
+                              clearSession();
+                              initialSessionRef.current = null;
+                              setUser(null);
+                              setView('login');
+                              showToast('Sesi berakhir atau akun tidak ditemukan.', 'error');
+                          }
+                          return;
+                      }
                       const updated = { id: doc.id, ...doc.data() };
                       setUser(updated);
 
@@ -486,7 +609,7 @@
               if (typeof unsubIncomingTxs === 'function') unsubIncomingTxs();
               if (typeof unsubOutgoingTxs === 'function') unsubOutgoingTxs();
           };
-      }, [user?.id, firebaseReady]);
+      }, [user?.id, firebaseReady, initialCheckDone]);
 
       const showToast = (message, type = 'success') => {
         setToast({ message, type });
@@ -505,17 +628,17 @@
           );
 
           if (foundUser) {
-            setUser(foundUser);
             const ts = String(foundUser.transfer_submitted).trim().toLowerCase();
             const isTransferSubmitted = ts === 'true' || ts === '1' || ts === 'yes';
-            
-            if (String(foundUser.status).toUpperCase() === 'ACTIVE') {
-              setView('dashboard');
-            } else if (isTransferSubmitted) {
-              setView('waiting_approval');
-            } else {
-              setView('transfer');
-            }
+            const nextView = String(foundUser.status).toUpperCase() === 'ACTIVE'
+              ? 'dashboard'
+              : (isTransferSubmitted ? 'waiting_approval' : 'transfer');
+
+            setUser(foundUser);
+            setActiveTab('beranda');
+            setView(nextView);
+            saveSession(foundUser, nextView, 'beranda');
+            initialSessionRef.current = { user: foundUser, view: nextView, activeTab: 'beranda' };
           } else {
             showToast('Username atau Kata Sandi salah!', 'error');
           }
@@ -552,7 +675,11 @@
 
           const response = await runBackend('saveNewUser', newUser);
           if(response && response.success) {
-            setUser(newUser); setView('transfer'); 
+            setUser(newUser);
+            setActiveTab('beranda');
+            setView('transfer');
+            saveSession(newUser, 'transfer', 'beranda');
+            initialSessionRef.current = { user: newUser, view: 'transfer', activeTab: 'beranda' };
           } else { showToast('Pendaftaran ditolak sistem.', 'error'); }
         } catch (error) { 
             let errMsg = 'Gagal menyimpan pendaftaran.';
@@ -578,6 +705,8 @@
       };
 
       const logout = () => {
+        clearSession();
+        initialSessionRef.current = null;
         setUser(null); setView('login');
         setLoginForm({ username: '', password: '' }); setShowPassword(false);
         setActiveTab('beranda');
@@ -662,24 +791,41 @@
               document.body.removeChild(tempInput);
               showToast('Link referral berhasil disalin!', 'success');
           } catch (err) {
-              showToast('Gagal menyalin link. Silakan salin manual.', 'error');
+              showToast('Gagal menyalin link. Silakan salin secara manual.', 'error');
           }
       };
 
+      // Komponen notifikasi Toast (menggantikan alert() browser)
       const Toast = () => {
           if (!toast) return null;
           return (
-              <div className={`fixed top-4 left-1/2 transform -translate-x-1/2 z-[100] px-5 py-3 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2.5 max-w-[90vw] animate-fade-in ${toast.type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-900 text-white'}`}>
-                  <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'} text-sm`}></i>
+              <div className={`fixed top-5 left-1/2 -translate-x-1/2 z-[100] w-[90%] max-w-sm px-4 py-3.5 rounded-2xl shadow-xl font-bold text-xs flex items-center gap-2.5 animate-fade-in ${toast.type === 'error' ? 'bg-rose-600 text-white' : 'bg-slate-900 text-white'}`}>
+                  <i className={`fas ${toast.type === 'error' ? 'fa-times-circle' : 'fa-check-circle'} text-base shrink-0`}></i>
                   <span>{toast.message}</span>
               </div>
           );
       };
 
-      // Data 4 nama upline di atas member & perhitungan bagian Admin Pengelola
-      const uplineChain = getUplineChain(user, allUsers, MAX_UPLINE_LEVELS);
-      const activeUplinesCount = uplineChain.filter(u => String(u.status).toUpperCase() === 'ACTIVE').length;
-      const estimatedAdminShare = REGISTRATION_FEE - (activeUplinesCount * UPLINE_COMMISSION);
+      // Data maks. 4 nama penerima transfer tetap Rp 25.000 & perhitungan bagian Admin Pengelola
+      const uplineChain = getRecipientChain(user, allUsers, MAX_UPLINE_LEVELS);
+      const recordedUplineTxs = outgoingTxs.filter(tx => Number(tx.level) !== 0 && String(tx.user_id || '').toUpperCase() !== 'ADMIN');
+      const recordedAdminTx = outgoingTxs.find(tx => Number(tx.level) === 0 || String(tx.user_id || '').toUpperCase() === 'ADMIN');
+
+      const displayUplines = outgoingTxs.length > 0
+          ? recordedUplineTxs.map((tx, idx) => ({
+              id: tx.id || `${tx.user_id}-${idx}`,
+              level: tx.level || idx + 1,
+              name: tx.to_user_name || findUserName(tx.user_id) || 'Upline',
+              role: tx.role || `Penerima #${tx.level || idx + 1}`,
+              status: 'ACTIVE',
+              amount: Number(tx.amount) || UPLINE_COMMISSION
+            }))
+          : uplineChain;
+
+      const displayAdminShare = outgoingTxs.length > 0
+          ? (recordedAdminTx ? Number(recordedAdminTx.amount) || 0 : Math.max(0, REGISTRATION_FEE - recordedUplineTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0)))
+          : (REGISTRATION_FEE - (uplineChain.length * UPLINE_COMMISSION));
+
       const totalOutgoingAmount = outgoingTxs.reduce((sum, tx) => sum + (Number(tx.amount) || 0), 0);
 
       if (view === 'login' || view === 'register' || view === 'reset_password') {
@@ -828,12 +974,12 @@
                         const demo = getDemoDB();
                         const nowStr = new Date().toISOString().replace('T', ' ').substring(0, 16);
                         const memberName = user.name || user.username || 'Member';
-                        const chain = getUplineChain(user, demo.users || [], MAX_UPLINE_LEVELS);
+                        const chain = getRecipientChain(user, demo.users || [], MAX_UPLINE_LEVELS);
                         let distributed = 0;
 
                         demo.users = (demo.users || []).map(u => {
                           if (String(u.id) === String(user.id)) return { ...u, status: 'ACTIVE' };
-                          const matched = chain.find(c => String(c.id) === String(u.id) && String(c.status).toUpperCase() === 'ACTIVE');
+                          const matched = chain.find(c => String(c.id) === String(u.id));
                           if (matched) {
                             distributed += UPLINE_COMMISSION;
                             return {
@@ -847,36 +993,37 @@
 
                         const newTxs = [];
                         chain.forEach(c => {
-                          if (String(c.status).toUpperCase() === 'ACTIVE') {
-                            newTxs.push({
-                              id: `TX-${Date.now()}-L${c.level}-${Math.floor(Math.random() * 1000)}`,
-                              user_id: c.id,
-                              to_user_name: c.name,
-                              from_user_id: user.id,
-                              from_user_name: memberName,
-                              amount: UPLINE_COMMISSION,
-                              level: c.level,
-                              description: `Komisi Level ${c.level} dari aktivasi ${memberName} untuk ${c.name}`,
-                              created_at: nowStr
-                            });
-                          }
+                          newTxs.push({
+                            id: `TX-${Date.now()}-L${c.level}-${Math.floor(Math.random() * 10000)}`,
+                            user_id: c.id,
+                            to_user_name: c.name,
+                            from_user_id: user.id,
+                            from_user_name: memberName,
+                            amount: UPLINE_COMMISSION,
+                            level: c.level,
+                            role: c.role,
+                            description: `Komisi tetap Rp 25.000 (${c.role}) dari aktivasi ${memberName} untuk ${c.name}`,
+                            created_at: nowStr
+                          });
                         });
                         const adminRemainder = REGISTRATION_FEE - distributed;
                         newTxs.push({
-                          id: `TX-${Date.now()}-ADMIN-${Math.floor(Math.random() * 1000)}`,
+                          id: `TX-${Date.now()}-ADMIN-${Math.floor(Math.random() * 10000)}`,
                           user_id: 'ADMIN',
                           to_user_name: 'Admin Pengelola',
                           from_user_id: user.id,
                           from_user_name: memberName,
                           amount: adminRemainder,
                           level: 0,
-                          description: `Sisa Dana Aktivasi (${memberName}) untuk Admin Pengelola`,
+                          description: distributed === 0
+                            ? `Dana Aktivasi (${memberName}) penuh untuk Admin Pengelola`
+                            : `Sisa Dana Aktivasi (${memberName}) untuk Admin Pengelola`,
                           created_at: nowStr
                         });
 
                         demo.transactions = [...(demo.transactions || []), ...newTxs];
                         saveDemoDB(demo);
-                        showToast('Simulasi ACC Admin berhasil! Dana Rp 150.000 telah dicatat.', 'success');
+                        showToast(`Simulasi ACC Admin berhasil! (${chain.length} upline × Rp 25.000 + Admin ${formatRupiah(adminRemainder)})`, 'success');
                       }}
                       className="w-full bg-amber-100 text-amber-800 font-bold py-3 rounded-xl text-xs flex justify-center items-center gap-2 hover:bg-amber-200 transition"
                     >
@@ -964,7 +1111,7 @@
                  <h1 className="font-bold text-slate-800 text-lg tracking-tight">Portal Ayo Berbagi</h1>
              </div>
              <div onClick={() => setActiveTab('profile')} className="w-10 h-10 rounded-full flex items-center justify-center font-bold overflow-hidden cursor-pointer bg-slate-100">
-                 <img src={`https://ui-avatars.com/api/?name=${user?.name}&background=f1f5f9&color=475569&bold=true`} alt="Avatar" className="w-full h-full object-cover" onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/100x100/f1f5f9/475569?text=U" }}/>
+                 <img src={`https://ui-avatars.com/api/?name=${encodeURIComponent(user?.name || 'Member')}&background=f1f5f9&color=475569&bold=true`} alt="Avatar" className="w-full h-full object-cover" onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/100x100/f1f5f9/475569?text=U" }}/>
              </div>
           </div>
 
@@ -976,7 +1123,7 @@
                       
                       <div className="px-1 pb-2">
                           <p className="text-slate-600 text-sm">Selamat datang kembali,</p>
-                          <h2 className="text-3xl font-bold text-green-800 mt-0.5">Hi {user?.name.split(' ')[0]}!</h2>
+                          <h2 className="text-3xl font-bold text-green-800 mt-0.5">Hi {user?.name?.split(' ')[0] || 'Member'}!</h2>
                           <p className="text-xs font-semibold text-slate-500 mt-1 uppercase tracking-widest">ID: {user?.ref_code}</p>
                       </div>
 
@@ -1053,7 +1200,6 @@
                       <div className="bg-white rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden mt-5">
                           <div className="bg-green-50/70 px-4 py-3 border-b border-green-100 flex items-center justify-between">
                               <h3 className="font-bold text-green-900 text-sm flex items-center gap-2">
-                                  <i className="fas fa-arrow-down-left text-green-600"></i>
                                   <i className="fas fa-coins text-green-600"></i>
                                   Riwayat Terima Transfer
                               </h3>
@@ -1122,7 +1268,7 @@
                                                       <div className="min-w-0">
                                                           <p className="text-xs font-bold text-slate-800 truncate">{recipientName}</p>
                                                           <p className="text-[10px] text-slate-500 font-medium">
-                                                              {isAdminTx ? 'Pengelola Sistem' : `Upline Level ${tx.level}`} • {tx.created_at || '-'}
+                                                              {isAdminTx ? 'Pengelola Sistem' : (tx.role || `Upline Level ${tx.level}`)} • {tx.created_at || '-'}
                                                           </p>
                                                       </div>
                                                   </div>
@@ -1176,46 +1322,42 @@
                                   <i className="fas fa-hand-holding-usd text-green-600"></i> 4 Penerima Transfer (Upline)
                               </h3>
                               <span className="text-[10px] font-bold bg-green-100 text-green-700 px-2 py-0.5 rounded-full">
-                                  {uplineChain.length} / {MAX_UPLINE_LEVELS}
+                                  {displayUplines.length} / {MAX_UPLINE_LEVELS}
                               </span>
                           </div>
                           <div className="px-5 py-2.5 bg-slate-50/50 border-b border-slate-100">
                               <p className="text-[10px] text-slate-500 font-medium leading-relaxed">
-                                  Menampilkan <strong>{uplineChain.length}</strong> dari maks. 4 nama upline di atas Anda yang berhak menerima transfer <strong>{formatRupiah(UPLINE_COMMISSION)}</strong> (aktif), sisanya masuk ke <strong>Admin Pengelola</strong>.
+                                  Komisi dipatenkan <strong>{formatRupiah(UPLINE_COMMISSION)}</strong> per orang (maks. 4 nama: rantai upline atas + pendaftar sebelumnya di 1 link referral yang sama). Sisanya masuk ke <strong>Admin Pengelola</strong>.
                               </p>
                           </div>
                           <div className="divide-y divide-slate-50">
-                              {uplineChain.length === 0 ? (
+                              {displayUplines.length === 0 ? (
                                   <p className="p-5 text-center text-xs text-slate-400 font-medium">
-                                      Belum ada upline member di atas Anda (mendaftar langsung di bawah Admin Pengelola).
+                                      Belum ada upline member di atas Anda (dana Rp 150.000 penuh masuk ke Admin Pengelola).
                                   </p>
-                              ) : uplineChain.map((up) => {
-                                  const isUpActive = String(up.status).toUpperCase() === 'ACTIVE';
-                                  return (
-                                      <div key={up.id} className="p-4 flex items-center justify-between gap-3 hover:bg-slate-50/50 transition">
-                                          <div className="flex items-center gap-3 min-w-0">
-                                              <div className="w-9 h-9 bg-green-100 text-green-700 rounded-full flex items-center justify-center font-black text-xs border border-green-200 shrink-0">
-                                                  L{up.level}
-                                              </div>
-                                              <div className="min-w-0">
-                                                  <p className="font-bold text-slate-800 text-sm truncate">{up.name}</p>
-                                                  <div className="flex items-center gap-1.5 mt-0.5">
-                                                      <span className="text-[10px] text-slate-500 font-medium">Level {up.level}</span>
-                                                      <span className={`px-1.5 py-0.5 text-[8px] font-bold rounded ${isUpActive ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
-                                                          {up.status}
-                                                      </span>
-                                                  </div>
-                                              </div>
+                              ) : displayUplines.map((up) => (
+                                  <div key={up.id} className="p-4 flex items-center justify-between gap-3 hover:bg-slate-50/50 transition">
+                                      <div className="flex items-center gap-3 min-w-0">
+                                          <div className="w-9 h-9 bg-green-100 text-green-700 rounded-full flex items-center justify-center font-black text-xs border border-green-200 shrink-0">
+                                              L{up.level}
                                           </div>
-                                          <div className="text-right shrink-0">
-                                              <p className={`text-xs font-black ${isUpActive ? 'text-green-700' : 'text-slate-400'}`}>
-                                                  {isUpActive ? formatRupiah(up.amount) : 'Rp 0'}
-                                              </p>
-                                              {!isUpActive && <p className="text-[8px] text-orange-600 font-bold">Non-aktif</p>}
+                                          <div className="min-w-0">
+                                              <p className="font-bold text-slate-800 text-sm truncate">{up.name}</p>
+                                              <div className="flex items-center gap-1.5 mt-0.5">
+                                                  <span className="text-[10px] text-slate-500 font-medium">{up.role || `Level ${up.level}`}</span>
+                                                  <span className="px-1.5 py-0.5 text-[8px] font-bold rounded bg-green-100 text-green-700">
+                                                      {up.status}
+                                                  </span>
+                                              </div>
                                           </div>
                                       </div>
-                                  );
-                              })}
+                                      <div className="text-right shrink-0">
+                                          <p className="text-xs font-black text-green-700">
+                                              {formatRupiah(UPLINE_COMMISSION)}
+                                          </p>
+                                      </div>
+                                  </div>
+                              ))}
                               {/* Baris Admin Pengelola */}
                               <div className="p-4 flex items-center justify-between gap-3 bg-slate-50/80">
                                   <div className="flex items-center gap-3 min-w-0">
@@ -1228,7 +1370,7 @@
                                       </div>
                                   </div>
                                   <span className="text-xs font-black text-slate-900 shrink-0">
-                                      {formatRupiah(estimatedAdminShare)}
+                                      {formatRupiah(displayAdminShare)}
                                   </span>
                               </div>
                           </div>
@@ -1364,7 +1506,7 @@
                   <div className="space-y-4 animate-fade-in">
                       <div className="bg-white p-6 rounded-[2rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 text-center relative mt-6">
                           <div className="w-20 h-20 bg-green-50 rounded-full flex items-center justify-center font-black text-2xl text-green-600 border-4 border-white shadow-sm absolute -top-10 left-1/2 transform -translate-x-1/2 overflow-hidden">
-                             <img src={`https://ui-avatars.com/api/?name=${user?.name}&background=e6f0e9&color=15803d&bold=true&size=128`} alt="Avatar" className="w-full h-full object-cover" onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/128x128/e6f0e9/15803d?text=U" }}/>
+                             <img src={`https://ui-avatars.com/api/?name=${encodeURIComponent(user?.name || 'Member')}&background=e6f0e9&color=15803d&bold=true&size=128`} alt="Avatar" className="w-full h-full object-cover" onError={(e) => { e.target.onerror = null; e.target.src="https://placehold.co/128x128/e6f0e9/15803d?text=U" }}/>
                           </div>
                           
                           <div className="mt-10">
