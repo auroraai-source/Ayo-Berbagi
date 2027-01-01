@@ -456,19 +456,23 @@
                 try {
                     await runBackend('updateUser', userId, { status: 'ACTIVE' });
 
+                    const REGISTRATION_FEE = 150000;
+                    const commissionLevels = [25000, 25000, 25000, 25000]; // 4 orang x Rp 25.000 = Rp 100.000
                     let currParentId = userToApprove.parent_id;
-                    const commissionLevels = [30000, 20000, 15000, 10000, 5000];
-                    const visited = new Set([String(userId).toLowerCase()]);
+                    const visited = new Set([
+                        String(userId).toLowerCase(),
+                        String(userToApprove.ref_code || '').toLowerCase()
+                    ].filter(Boolean));
                     const userUpdates = [];
                     const txToSave = [];
                     let totalDistributedToUplines = 0;
                     const nowStr = new Date().toISOString().replace('T', ' ').substring(0, 16);
+                    const memberName = userToApprove.name || userToApprove.username || 'Member';
 
                     for (let level = 0; level < commissionLevels.length; level++) {
                         if (!currParentId || String(currParentId).toUpperCase() === 'ADMIN') break;
                         const parentKey = String(currParentId).toLowerCase();
                         if (visited.has(parentKey)) break;
-                        visited.add(parentKey);
 
                         const parentUser = users.find(u =>
                             String(u.ref_code || '').toLowerCase() === parentKey ||
@@ -476,11 +480,14 @@
                         );
 
                         if (!parentUser) break;
+                        visited.add(String(parentUser.id || '').toLowerCase());
+                        visited.add(String(parentUser.ref_code || '').toLowerCase());
 
                         if (String(parentUser.status).toUpperCase() === 'ACTIVE') {
                             const amount = commissionLevels[level];
                             const newBalance = (Number(parentUser.balance) || 0) + amount;
                             const newEarnings = (Number(parentUser.total_earnings) || 0) + amount;
+                            const parentName = parentUser.name || parentUser.username || 'Member';
 
                             userUpdates.push({
                                 id: parentUser.id,
@@ -490,10 +497,12 @@
                             txToSave.push({
                                 id: `TX-${Date.now()}-L${level + 1}-${Math.floor(Math.random() * 1000)}`,
                                 user_id: parentUser.id,
+                                to_user_name: parentName,
                                 from_user_id: userToApprove.id,
+                                from_user_name: memberName,
                                 amount: amount,
                                 level: level + 1,
-                                description: `Komisi Level ${level + 1} dari aktivasi ${userToApprove.name}`,
+                                description: `Komisi Level ${level + 1} dari aktivasi ${memberName} untuk ${parentName}`,
                                 created_at: nowStr
                             });
 
@@ -503,18 +512,19 @@
                         currParentId = parentUser.parent_id;
                     }
 
-                    const remainingForAdmin = 100000 - totalDistributedToUplines;
+                    const remainingForAdmin = REGISTRATION_FEE - totalDistributedToUplines;
                     if (remainingForAdmin > 0) {
-                        const memberName = userToApprove.name || 'Member';
                         txToSave.push({
                             id: `TX-${Date.now()}-ADMIN-${Math.floor(Math.random() * 1000)}`,
                             user_id: 'ADMIN',
+                            to_user_name: 'Admin Pengelola',
                             from_user_id: userToApprove.id,
+                            from_user_name: memberName,
                             amount: remainingForAdmin,
                             level: 0,
                             description: totalDistributedToUplines === 0
-                                ? `Sisa Dana Aktivasi (${memberName}) - Tanpa Upline`
-                                : `Sisa Dana Aktivasi (${memberName})`,
+                                ? `Sisa Dana Aktivasi (${memberName}) - Tanpa Upline untuk Admin Pengelola`
+                                : `Sisa Dana Aktivasi (${memberName}) untuk Admin Pengelola`,
                             created_at: nowStr
                         });
                     }
@@ -526,7 +536,7 @@
                         await runBackend('saveTransactionsBatch', txToSave);
                     }
 
-                    showToast(`Sukses! Akun ${userToApprove.name} Aktif & Dana disalurkan.`);
+                    showToast(`Sukses! Akun ${memberName} Aktif & Dana Rp 150.000 disalurkan (${userUpdates.length} upline + Admin Pengelola).`);
                     setIsSyncing(false);
                 } catch (e) {
                     showToast('Gagal mengaktifkan user: ' + String(e), 'error');
@@ -839,7 +849,7 @@
                                     <div className="bg-slate-900 rounded-2xl shadow-lg p-6 md:p-8 text-white relative overflow-hidden">
                                         <div className="absolute right-0 top-0 opacity-10"><Icon name="activity" className="w-48 h-48" /></div>
                                         <h3 className="text-xl font-bold mb-2 relative z-10">Pusat Kendali Aplikasi</h3>
-                                        <p className="text-slate-400 text-sm max-w-2xl relative z-10">Kelola pendaftaran baru, pencairan dana, dan atur produk digital langsung dari satu layar. Notifikasi angka merah pada menu menandakan ada tugas yang harus diselesaikan.</p>
+                                        <p className="text-slate-400 text-sm max-w-2xl relative z-10">Kelola pendaftaran baru (Rp 150.000: 4 upline × Rp 25.000 + Admin Rp 50.000), pencairan dana, dan atur produk digital langsung dari satu layar. Notifikasi angka merah pada menu menandakan ada tugas yang harus diselesaikan.</p>
                                     </div>
                                 </div>
                             )}
@@ -884,7 +894,7 @@
                             {/* TAB: VERIFIKASI */}
                             {activeTab === 'verifikasi' && (
                                 <div className="max-w-4xl mx-auto space-y-4 animate-fade-in">
-                                    <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl flex items-start gap-3 text-amber-800 mb-6"><Icon name="info" className="w-5 h-5 shrink-0 mt-0.5" /><p className="text-sm font-medium">Ini adalah member yang <strong>sudah menekan tombol Konfirmasi Transfer</strong> di aplikasinya. Cek mutasi rekening Anda terlebih dahulu.</p></div>
+                                    <div className="bg-amber-50 border border-amber-200 p-4 rounded-xl flex items-start gap-3 text-amber-800 mb-6"><Icon name="info" className="w-5 h-5 shrink-0 mt-0.5" /><p className="text-sm font-medium">Ini adalah member yang <strong>sudah menekan tombol Konfirmasi Transfer</strong> di aplikasinya. Cek mutasi rekening Anda terlebih dahulu. Dana pendaftaran <strong>Rp 150.000</strong> dibagi ke 4 upline aktif (masing-masing <strong>Rp 25.000</strong>) dan sisanya (<strong>Rp 50.000</strong> atau lebih jika upline kurang dari 4) untuk <strong>Admin Pengelola</strong>.</p></div>
                                     <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden">
                                         <div className="divide-y divide-slate-100">
                                             {pendingUsersReady.length === 0 ? (
@@ -899,7 +909,8 @@
                                                         <p className="text-sm text-slate-500 mb-3"><Icon name="phone" className="w-3 h-3 inline"/> {u.phone}</p>
                                                         <div className="bg-slate-100 p-3 md:p-4 rounded-xl border border-slate-200 inline-block w-full md:w-auto text-center md:text-left">
                                                             <p className="text-[10px] text-slate-500 uppercase font-bold mb-1">Nominal Transfer (Cek Mutasi):</p>
-                                                            <p className="text-2xl font-black text-green-600">Rp {(Number(u.transfer_amount) || 100000).toLocaleString('id-ID')}</p>
+                                                            <p className="text-2xl font-black text-green-600">Rp {(Number(u.transfer_amount) || 150000).toLocaleString('id-ID')}</p>
+                                                            <p className="text-[10px] text-slate-500 font-semibold mt-1">Pembagian: 4 Upline × Rp 25.000 | Admin Rp 50.000</p>
                                                         </div>
                                                     </div>
                                                     <button onClick={() => handleBagiAndApproveUser(u.id)} disabled={isSyncing} className={`font-bold py-4 px-4 md:px-6 rounded-xl shadow-lg transition flex items-center justify-center gap-2 md:transform md:hover:scale-105 shrink-0 w-full md:w-auto ${isSyncing ? 'bg-slate-300 text-slate-500' : 'bg-green-600 hover:bg-green-700 text-white'}`}><Icon name="share" className="w-5 h-5 shrink-0" /> TERIMA & AKTIFKAN</button>
