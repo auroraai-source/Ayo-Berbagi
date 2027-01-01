@@ -79,7 +79,7 @@
 
       if (!firebaseInitPromise) {
         firebaseInitPromise = (async () => {
-          // Jika dibuka di sandbox Preview / file lokal tanpa origin http(s) yang valid
+          // Mode Preview hanya aktif jika dibuka di sandbox non-HTTP (about:, blob:, file:)
           const isSandbox = !window.location.protocol.startsWith('http') || window.location.href.startsWith('about:') || window.location.href.startsWith('blob:');
           if (isSandbox && FIREBASE_CONFIG_ENDPOINT.startsWith('/')) {
             isDemoMode = true;
@@ -87,15 +87,14 @@
           }
 
           try {
-            const response = await fetch(FIREBASE_CONFIG_ENDPOINT);
-            if (!response.ok) {
-              isDemoMode = true;
-              return null;
+            const response = await fetch(FIREBASE_CONFIG_ENDPOINT, { cache: 'no-store' });
+            const contentType = response.headers.get('content-type') || '';
+            if (!response.ok || !contentType.includes('application/json')) {
+              throw new Error(`Endpoint ${FIREBASE_CONFIG_ENDPOINT} gagal (${response.status}).`);
             }
             const config = await response.json();
             if (!config || !config.apiKey || !config.projectId || !window.firebase) {
-              isDemoMode = true;
-              return null;
+              throw new Error("Konfigurasi Firebase di Environment Variables Vercel belum lengkap.");
             }
             if (!window.firebase.apps.length) {
               window.firebase.initializeApp(config);
@@ -104,9 +103,9 @@
             isDemoMode = false;
             return db;
           } catch (fetchErr) {
-            // Fallback halus ke Mode Preview Lokal agar tidak menimbulkan console error di Preview
-            isDemoMode = true;
-            return null;
+            // Reset promise agar bisa mencoba ulang, jangan sembunyikan error saat di server production
+            firebaseInitPromise = null;
+            throw fetchErr;
           }
         })();
       }
