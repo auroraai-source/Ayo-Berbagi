@@ -1311,54 +1311,6 @@
                               )}
                           </div>
                       </div>
-
-                      {/* RIWAYAT WITHDRAW / PENARIKAN DANA */}
-                      <div className="bg-white rounded-[1.25rem] shadow-[0_2px_15px_-3px_rgba(0,0,0,0.07)] border border-slate-100 overflow-hidden">
-                          <div className="bg-rose-50/70 px-4 py-3 border-b border-rose-100 flex items-center justify-between">
-                              <h3 className="font-bold text-rose-900 text-sm flex items-center gap-2">
-                                  <i className="fas fa-wallet text-rose-600"></i>
-                                  Riwayat Withdraw
-                              </h3>
-                              <div className="flex items-center gap-2">
-                                  <span className="text-[10px] font-bold bg-rose-100 text-rose-700 px-2 py-0.5 rounded-full">
-                                      {wdHistory.length} Trans.
-                                  </span>
-                                  <button onClick={() => setActiveTab('withdraw')} className="text-[10px] font-bold text-blue-600 hover:underline">
-                                      Tarik Dana
-                                  </button>
-                              </div>
-                          </div>
-                          <div className="divide-y divide-slate-50 max-h-64 overflow-y-auto custom-scroll">
-                              {wdHistory.length === 0 ? (
-                                  <p className="p-5 text-center text-xs text-slate-400 font-medium">
-                                      Belum ada riwayat penarikan dana (withdraw).
-                                  </p>
-                              ) : wdHistory.map((wd, idx) => {
-                                  const isApproved = String(wd.status).toUpperCase() === 'APPROVED';
-                                  const hasAdminFee = wd.admin_fee !== undefined && wd.admin_fee !== null;
-                                  const netReceived = wd.net_amount !== undefined && wd.net_amount !== null ? Number(wd.net_amount) : Number(wd.amount);
-                                  return (
-                                      <div key={wd.id || idx} className="p-3.5 flex items-center justify-between gap-3 hover:bg-slate-50/60 transition">
-                                          <div className="min-w-0">
-                                              <p className="text-xs font-bold text-slate-800">{formatRupiah(wd.amount)}</p>
-                                              {hasAdminFee && (
-                                                  <p className="text-[10px] text-green-700 font-bold mt-0.5">
-                                                      Bersih: {formatRupiah(netReceived)} <span className="text-slate-400 font-medium">(Admin {formatRupiah(wd.admin_fee)})</span>
-                                                  </p>
-                                              )}
-                                              <p className="text-[10px] text-slate-500 font-medium truncate mt-0.5">
-                                                  {wd.bank_name} - {wd.account_number}
-                                              </p>
-                                              <p className="text-[9px] text-slate-400 mt-0.5">{wd.created_at || '-'}</p>
-                                          </div>
-                                          <span className={`px-2 py-1 text-[9px] font-bold rounded-md shrink-0 ${isApproved ? 'bg-green-100 text-green-700' : 'bg-orange-100 text-orange-700'}`}>
-                                              {isApproved ? 'SELESAI' : wd.status}
-                                          </span>
-                                      </div>
-                                  );
-                              })}
-                          </div>
-                      </div>
                   </div>
               )}
 
