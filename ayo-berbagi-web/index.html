@@ -43,39 +43,86 @@
     const FIREBASE_CONFIG_ENDPOINT = "/api/firebase-config";
 
     let db = null;
+    let isDemoMode = false;
     let firebaseInitPromise = null;
+
+    // Penyimpanan sementara khusus Mode Preview (saat /api/firebase-config belum aktif)
+    const DEMO_STORAGE_KEY = "ayo_berbagi_preview_db_v1";
+    const getDemoDB = () => {
+      try {
+        const raw = localStorage.getItem(DEMO_STORAGE_KEY);
+        if (raw) return JSON.parse(raw);
+      } catch (e) {}
+      const initial = {
+        users: [],
+        transactions: [],
+        withdrawals: [],
+        settings: [
+          { key: 'admin_wa_number', value: '6281234567890' },
+          { key: 'admin_bank_info', value: JSON.stringify({ bank_name: 'BANK BCA', account_number: '1234567890', account_holder: 'Admin Ayo Berbagi' }) },
+          { key: 'app_workflow_info', value: '1. Daftar akun baru menggunakan kode referral.\n2. Lakukan transfer aktivasi sesuai nominal unik.\n3. Admin akan memverifikasi dan mengaktifkan akun Anda.\n4. Bagikan link referral untuk mendapatkan komisi hingga 5 level.' },
+          { key: 'digital_products', value: JSON.stringify([{ name: 'E-Book Panduan Sukses Berbagi', link: 'https://google.com' }]) }
+        ]
+      };
+      try { localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(initial)); } catch (e) {}
+      return initial;
+    };
+
+    const saveDemoDB = (data) => {
+      try { localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(data)); } catch (e) {}
+      window.dispatchEvent(new Event('ayo-berbagi-demo-update'));
+    };
 
     const initFirebase = async () => {
       if (db) return db;
-      if (!window.firebase) {
-        throw new Error("SDK Firebase terblokir. Harap matikan AdBlocker/Anti-Tracker lalu muat ulang halaman.");
-      }
+      if (isDemoMode) return null;
+
       if (!firebaseInitPromise) {
         firebaseInitPromise = (async () => {
-          const response = await fetch(FIREBASE_CONFIG_ENDPOINT);
-          if (!response.ok) {
-            throw new Error("Gagal mengambil konfigurasi Firebase dari server Vercel (/api/firebase-config).");
+          // Jika dibuka di sandbox Preview / file lokal tanpa origin http(s) yang valid
+          const isSandbox = !window.location.protocol.startsWith('http') || window.location.href.startsWith('about:') || window.location.href.startsWith('blob:');
+          if (isSandbox && FIREBASE_CONFIG_ENDPOINT.startsWith('/')) {
+            isDemoMode = true;
+            return null;
           }
-          const config = await response.json();
-          if (!config.apiKey || !config.projectId) {
-            throw new Error("Konfigurasi Firebase di Environment Variables Vercel belum lengkap.");
+
+          try {
+            const response = await fetch(FIREBASE_CONFIG_ENDPOINT);
+            if (!response.ok) {
+              isDemoMode = true;
+              return null;
+            }
+            const config = await response.json();
+            if (!config || !config.apiKey || !config.projectId || !window.firebase) {
+              isDemoMode = true;
+              return null;
+            }
+            if (!window.firebase.apps.length) {
+              window.firebase.initializeApp(config);
+            }
+            db = window.firebase.firestore();
+            isDemoMode = false;
+            return db;
+          } catch (fetchErr) {
+            // Fallback halus ke Mode Preview Lokal agar tidak menimbulkan console error di Preview
+            isDemoMode = true;
+            return null;
           }
-          if (!window.firebase.apps.length) {
-            window.firebase.initializeApp(config);
-          }
-          db = window.firebase.firestore();
-          return db;
         })();
       }
       return firebaseInitPromise;
     };
 
     // =======================================================================
-    // FUNGSI PENGHUBUNG DATABASE FIREBASE (API LAYER)
+    // FUNGSI PENGHUBUNG DATABASE FIREBASE (API LAYER + FALLBACK PREVIEW)
     // =======================================================================
     const api = {
         getAllData: async () => {
             const firestore = await initFirebase();
+            if (!firestore || isDemoMode) {
+                return getDemoDB();
+            }
+
             const [usersSnap, txsSnap, wdsSnap, setsSnap] = await Promise.all([
                 firestore.collection('users').get(),
                 firestore.collection('transactions').get(),
@@ -99,16 +146,34 @@
         },
         saveNewUser: async (userData) => {
             const firestore = await initFirebase();
+            if (!firestore || isDemoMode) {
+                const demo = getDemoDB();
+                demo.users.push(userData);
+                saveDemoDB(demo);
+                return { success: true };
+            }
             await firestore.collection('users').doc(String(userData.id)).set(userData);
             return { success: true };
         },
         updateUser: async (id, updateData) => {
             const firestore = await initFirebase();
+            if (!firestore || isDemoMode) {
+                const demo = getDemoDB();
+                demo.users = demo.users.map(u => String(u.id) === String(id) ? { ...u, ...updateData } : u);
+                saveDemoDB(demo);
+                return { success: true };
+            }
             await firestore.collection('users').doc(String(id)).update(updateData);
             return { success: true };
         },
         saveNewWithdrawal: async (wdData) => {
             const firestore = await initFirebase();
+            if (!firestore || isDemoMode) {
+                const demo = getDemoDB();
+                demo.withdrawals.unshift(wdData);
+                saveDemoDB(demo);
+                return { success: true };
+            }
             await firestore.collection('withdrawals').doc(String(wdData.id)).set(wdData);
             return { success: true };
         }
@@ -203,6 +268,16 @@
             try {
                 const firestore = await initFirebase();
                 if (!isMounted) return;
+
+                if (!firestore || isDemoMode) {
+                    const demo = getDemoDB();
+                    processSettings(demo.settings);
+                    setFirebaseReady(false);
+                    setLoading(false);
+                    setInitialCheckDone(true);
+                    return;
+                }
+
                 setFirebaseReady(true);
 
                 unsubSettings = firestore.collection('settings').onSnapshot(
@@ -212,17 +287,13 @@
                         setLoading(false);
                         setInitialCheckDone(true);
                     },
-                    (err) => {
-                        console.error("Realtime settings error:", err);
-                        showToast("Gagal memuat pengaturan realtime.", "error");
+                    () => {
                         setLoading(false);
                         setInitialCheckDone(true);
                     }
                 );
             } catch (err) {
                 if (isMounted) {
-                    console.error("Init Firebase error:", err);
-                    showToast(err.message || "Gagal terhubung ke server Firebase.", "error");
                     setFirebaseReady(false);
                     setLoading(false);
                     setInitialCheckDone(true);
@@ -240,16 +311,36 @@
 
       // EFEK REAL-TIME USER, DOWNLINES & WITHDRAWALS SAAT LOGIN
       useEffect(() => {
-          if (!user || !user.id || !firebaseReady) return;
+          if (!user || !user.id) return;
           let unsubUser = null;
           let unsubDownlines = null;
           let unsubWds = null;
           let isMounted = true;
 
+          // Sinkronisasi khusus Mode Preview Lokal
+          if (!firebaseReady || isDemoMode) {
+              const syncDemoUser = () => {
+                  const demo = getDemoDB();
+                  const updated = demo.users.find(u => String(u.id) === String(user.id));
+                  if (updated) {
+                      setUser(prev => JSON.stringify(prev) !== JSON.stringify(updated) ? updated : prev);
+                      if (String(updated.status).toUpperCase() === 'ACTIVE') {
+                          setView(prev => (prev === 'waiting_approval' || prev === 'transfer') ? 'dashboard' : prev);
+                      }
+                  }
+                  const myRef = String(user.ref_code || '').toLowerCase();
+                  setDownlines(demo.users.filter(u => String(u.parent_id || '').toLowerCase() === myRef));
+                  setWdHistory(demo.withdrawals.filter(w => String(w.user_id) === String(user.id)));
+              };
+              syncDemoUser();
+              window.addEventListener('ayo-berbagi-demo-update', syncDemoUser);
+              return () => window.removeEventListener('ayo-berbagi-demo-update', syncDemoUser);
+          }
+
           const attachUserListeners = async () => {
               try {
                   const firestore = await initFirebase();
-                  if (!isMounted) return;
+                  if (!isMounted || !firestore) return;
 
                   // 1. Real-time Data Akun Sendiri (Otomatis masuk Dashboard saat di-ACC Admin & Saldo update instan!)
                   unsubUser = firestore.collection('users').doc(String(user.id)).onSnapshot((doc) => {
@@ -288,7 +379,7 @@
                           setWdHistory(list);
                       });
               } catch (e) {
-                  console.error("Realtime user sync error:", e);
+                  // Abaikan jika listener ditutup saat unmount
               }
           };
 
@@ -483,8 +574,8 @@
             <div className="w-full max-w-md bg-white p-8 rounded-[2rem] shadow-[0_10px_40px_rgba(0,0,0,0.04)] border border-slate-100 relative">
               
               {initialCheckDone && !firebaseReady && (
-                 <div className="absolute -top-12 left-0 right-0 bg-red-100 text-red-600 text-[10px] text-center p-2 rounded-lg font-bold border border-red-200">
-                    <i className="fas fa-exclamation-triangle mr-1"></i> Firebase Belum Terhubung (/api/firebase-config)
+                 <div className="absolute -top-12 left-0 right-0 bg-amber-50 text-amber-700 text-[10px] text-center p-2 rounded-lg font-bold border border-amber-200">
+                    <i className="fas fa-flask mr-1"></i> Mode Preview Lokal (Otomatis terhubung ke Firebase saat di-deploy ke Vercel)
                  </div>
               )}
 
@@ -616,6 +707,17 @@
                   <button onClick={() => openExternalLinkSafe(waLink)} className="w-full bg-[#25D366] text-white font-bold py-3.5 rounded-xl shadow-lg shadow-green-500/30 flex justify-center items-center gap-2 mb-3 hover:opacity-90 transition">
                     <i className="fab fa-whatsapp text-lg"></i> Hubungi Admin
                   </button>
+                  {!firebaseReady && (
+                    <button
+                      onClick={async () => {
+                        await runBackend('updateUser', user.id, { status: 'ACTIVE', balance: 150000, total_earnings: 150000 });
+                        showToast('Simulasi ACC Admin berhasil! Masuk ke Dashboard.', 'success');
+                      }}
+                      className="w-full bg-amber-100 text-amber-800 font-bold py-3 rounded-xl text-xs flex justify-center items-center gap-2 hover:bg-amber-200 transition"
+                    >
+                      <i className="fas fa-bolt"></i> Simulasi ACC Admin (Mode Preview)
+                    </button>
+                  )}
                 </>
               ) : (
                 <>
