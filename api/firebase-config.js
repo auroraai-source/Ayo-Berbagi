@@ -2,9 +2,9 @@
  * Vercel Serverless Function: /api/firebase-config
  * Mengambil konfigurasi Firebase dari Environment Variables Vercel
  * sehingga API Key tidak pernah tertulis di kode frontend.
+ * Menggunakan format module.exports agar langsung berjalan di Vercel tanpa package.json.
  */
-export default function handler(req, res) {
-  // Mengizinkan akses lintas domain (berguna jika Web Utama di-embed di Google Sites)
+module.exports = function handler(req, res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
@@ -36,4 +36,4 @@ export default function handler(req, res) {
   // Cache singkat di edge/browser untuk performa cepat
   res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate');
   return res.status(200).json(firebaseConfig);
-}
+};
