@@ -10,7 +10,9 @@
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- Firebase SDK (Compat untuk integrasi single-file HTML) -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
   <link href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css" rel="stylesheet">
   
   <style>
@@ -23,6 +25,7 @@
     .custom-scroll::-webkit-scrollbar { width: 4px; }
     .custom-scroll::-webkit-scrollbar-track { background: transparent; }
     .custom-scroll::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+    .pb-safe { padding-bottom: env(safe-area-inset-bottom); }
   </style>
 </head>
 <body class="bg-slate-50 text-slate-900 min-h-screen">
@@ -32,53 +35,90 @@
     const { useState, useEffect } = React;
 
     // =======================================================================
-    // KONFIGURASI SUPABASE DATABASE
+    // KONFIGURASI FIREBASE DINAMIS DARI VERCEL ENV (/api/firebase-config)
+    // API Key TIDAK diletakkan di frontend demi keamanan.
+    // Jika file ini di-embed di Google Sites, ganti dengan URL Vercel Anda:
+    // contoh: "https://nama-project-anda.vercel.app/api/firebase-config"
     // =======================================================================
-    const SUPABASE_URL = "https://bgfbzjqqdstidcpnxkgf.supabase.co"; // Ganti dengan URL Supabase Anda jika ada
-    const SUPABASE_KEY = "sb_publishable_I4DllYsyJWuZLeezrivgdg_Z7qCiITQ"; // Ganti dengan anon key Supabase Anda
-    
-    // PENCEGAHAN CRASH: Cek ketersediaan script Supabase
-    const supabase = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+    const FIREBASE_CONFIG_ENDPOINT = "/api/firebase-config";
+
+    let db = null;
+    let firebaseInitPromise = null;
+
+    const initFirebase = async () => {
+      if (db) return db;
+      if (!window.firebase) {
+        throw new Error("SDK Firebase terblokir. Harap matikan AdBlocker/Anti-Tracker lalu muat ulang halaman.");
+      }
+      if (!firebaseInitPromise) {
+        firebaseInitPromise = (async () => {
+          const response = await fetch(FIREBASE_CONFIG_ENDPOINT);
+          if (!response.ok) {
+            throw new Error("Gagal mengambil konfigurasi Firebase dari server Vercel (/api/firebase-config).");
+          }
+          const config = await response.json();
+          if (!config.apiKey || !config.projectId) {
+            throw new Error("Konfigurasi Firebase di Environment Variables Vercel belum lengkap.");
+          }
+          if (!window.firebase.apps.length) {
+            window.firebase.initializeApp(config);
+          }
+          db = window.firebase.firestore();
+          return db;
+        })();
+      }
+      return firebaseInitPromise;
+    };
 
     // =======================================================================
-    // FUNGSI PENGHUBUNG DATABASE (API LAYER)
+    // FUNGSI PENGHUBUNG DATABASE FIREBASE (API LAYER)
     // =======================================================================
     const api = {
         getAllData: async () => {
-            const [users, txs, wds, sets] = await Promise.all([
-                supabase.from('users').select('*').order('created_at', { ascending: true }),
-                supabase.from('transactions').select('*'),
-                supabase.from('withdrawals').select('*').order('created_at', { ascending: false }),
-                supabase.from('settings').select('*')
+            const firestore = await initFirebase();
+            const [usersSnap, txsSnap, wdsSnap, setsSnap] = await Promise.all([
+                firestore.collection('users').get(),
+                firestore.collection('transactions').get(),
+                firestore.collection('withdrawals').get(),
+                firestore.collection('settings').get()
             ]);
-            return { users: users.data || [], transactions: txs.data || [], withdrawals: wds.data || [], settings: sets.data || [] };
+
+            const users = usersSnap.docs
+                .map(doc => ({ id: doc.id, ...doc.data() }))
+                .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
+
+            const transactions = txsSnap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+
+            const withdrawals = wdsSnap.docs
+                .map(doc => ({ id: doc.id, ...doc.data() }))
+                .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+
+            const settings = setsSnap.docs.map(doc => ({ key: doc.id, ...doc.data() }));
+
+            return { users, transactions, withdrawals, settings };
         },
         saveNewUser: async (userData) => {
-            const { error } = await supabase.from('users').insert([userData]);
-            if (error) throw error;
+            const firestore = await initFirebase();
+            await firestore.collection('users').doc(String(userData.id)).set(userData);
             return { success: true };
         },
         updateUser: async (id, updateData) => {
-            const { error } = await supabase.from('users').update(updateData).eq('id', id);
-            if (error) throw error;
+            const firestore = await initFirebase();
+            await firestore.collection('users').doc(String(id)).update(updateData);
             return { success: true };
         },
         saveNewWithdrawal: async (wdData) => {
-            const { error } = await supabase.from('withdrawals').insert([wdData]);
-            if (error) throw error;
+            const firestore = await initFirebase();
+            await firestore.collection('withdrawals').doc(String(wdData.id)).set(wdData);
             return { success: true };
         }
     };
 
-    async function runGAS(functionName, ...args) {
-      if (!supabase) {
-         alert("Sistem database terblokir. Harap matikan AdBlocker/Anti-Tracker lalu muat ulang (refresh) halaman.");
-         return Promise.reject("Sistem Diblokir Browser");
-      }
+    async function runBackend(functionName, ...args) {
       try {
         return await api[functionName](...args);
       } catch (error) {
-        console.error("SUPABASE ERROR:", error);
+        console.error("FIREBASE ERROR:", error);
         throw error;
       }
     }
@@ -91,7 +131,8 @@
       const [activeTab, setActiveTab] = useState('beranda');
       const [loading, setLoading] = useState(false);
       const [user, setUser] = useState(null);
-      const [initialCheckDone, setInitialCheckDone] = useState(false); // State baru untuk cek koneksi awal
+      const [initialCheckDone, setInitialCheckDone] = useState(false);
+      const [firebaseReady, setFirebaseReady] = useState(false);
       
       const [adminSettings, setAdminSettings] = useState({});
       const [appUrl, setAppUrl] = useState(''); 
@@ -110,7 +151,6 @@
       
       const [downlines, setDownlines] = useState([]);
       const [wdHistory, setWdHistory] = useState([]);
-      const [syncTrigger, setSyncTrigger] = useState(0);
 
       // FUNGSI BANTU MEMPROSES SETTING
       const processSettings = (settingsData) => {
@@ -122,53 +162,33 @@
           }
       };
 
-      // FUNGSI BANTU SINKRONISASI DATA
-      const fetchSyncData = async () => {
-         if (!user) return;
-         try {
-             const data = await runGAS('getAllData');
-             const users = data.users || [];
-             const updatedUser = users.find(u => String(u.id) === String(user.id));
-             if (updatedUser) setUser(updatedUser);
-
-             const myDownlines = users.filter(u => String(u.parent_id).toLowerCase() === String(user.ref_code).toLowerCase());
-             setDownlines(myDownlines);
-
-             const wds = data.withdrawals || [];
-             const myWds = wds.filter(w => String(w.user_id) === String(user.id));
-             setWdHistory(myWds.reverse()); 
-
-             if (data.settings) processSettings(data.settings);
-         } catch (e) { console.log("Silent sync error", e); }
-      };
-
-      // EFEK SAAT PERTAMA KALI DIBUKA
+      // EFEK SAAT PERTAMA KALI DIBUKA: Tangkap Referral & Aktifkan Realtime Settings
       useEffect(() => {
-        // Cek apakah supabase berhasil dimuat. Jika tidak, tetap tampilkan form namun dengan peringatan
-        if (!supabase) {
-           showToast("Gagal memuat database. Matikan AdBlock/Anti-Tracker.", "error");
-           setInitialCheckDone(true);
-           return;
-        }
+        let unsubSettings = null;
+        let isMounted = true;
+
+        try {
+            setAppUrl(window.location.origin + window.location.pathname);
+        } catch (e) {}
 
         // FUNGSI KHUSUS MENANGKAP KODE REFERRAL
         const handleRefParam = (refParam) => {
              if (refParam && refParam.length > 0) {
                  const code = Array.isArray(refParam) ? refParam[0] : refParam;
                  setRegisterForm(prev => ({ ...prev, ref_code: code }));
-                 setIsRefLocked(true); // Kunci agar user tidak bisa mengubah upline sembarangan
-                 setView('register');  // Paksa pindah ke halaman Pendaftaran
+                 setIsRefLocked(true);
+                 setView('register');
              }
         };
 
-        // Coba ambil param dari URL
+        // Lapis 1: Ambil param dari URL
         try {
             const urlParams = new URLSearchParams(window.location.search);
             const refParam = urlParams.get('ref');
             if (refParam) handleRefParam(refParam);
         } catch(e) {}
 
-        // Lapis 2: TRIK MENGINTIP URL GOOGLE SITES (document.referrer)
+        // Lapis 2: Intip URL Google Sites (document.referrer)
         try {
             if (document.referrer) {
                 const refUrl = new URL(document.referrer);
@@ -177,27 +197,110 @@
             }
         } catch(e) {}
 
-        // Minta data dan URL Resmi dari Server
-        setLoading(true);
-        runGAS('getAllData').then(data => {
-            if (data && data.settings) processSettings(data.settings);
-            if (data && data.appUrl) setAppUrl(data.appUrl);
-            setLoading(false);
-            setInitialCheckDone(true);
-        }).catch(err => {
-            console.log("Gagal memuat setting awal.", err);
-            showToast("Gagal terhubung ke server database.", "error");
-            setLoading(false);
-            setInitialCheckDone(true);
-        });
+        // Inisialisasi Firebase & Pasang Listener Real-time untuk Settings
+        const bootstrapFirebase = async () => {
+            setLoading(true);
+            try {
+                const firestore = await initFirebase();
+                if (!isMounted) return;
+                setFirebaseReady(true);
+
+                unsubSettings = firestore.collection('settings').onSnapshot(
+                    (snap) => {
+                        const sets = snap.docs.map(doc => ({ key: doc.id, ...doc.data() }));
+                        processSettings(sets);
+                        setLoading(false);
+                        setInitialCheckDone(true);
+                    },
+                    (err) => {
+                        console.error("Realtime settings error:", err);
+                        showToast("Gagal memuat pengaturan realtime.", "error");
+                        setLoading(false);
+                        setInitialCheckDone(true);
+                    }
+                );
+            } catch (err) {
+                if (isMounted) {
+                    console.error("Init Firebase error:", err);
+                    showToast(err.message || "Gagal terhubung ke server Firebase.", "error");
+                    setFirebaseReady(false);
+                    setLoading(false);
+                    setInitialCheckDone(true);
+                }
+            }
+        };
+
+        bootstrapFirebase();
+
+        return () => {
+            isMounted = false;
+            if (typeof unsubSettings === 'function') unsubSettings();
+        };
       }, []);
 
-      // EFEK PEMBARUAN DATA REAL-TIME
+      // EFEK REAL-TIME USER, DOWNLINES & WITHDRAWALS SAAT LOGIN
       useEffect(() => {
-          if (user && syncTrigger > 0) {
-              fetchSyncData();
-          }
-      }, [syncTrigger, user]);
+          if (!user || !user.id || !firebaseReady) return;
+          let unsubUser = null;
+          let unsubDownlines = null;
+          let unsubWds = null;
+          let isMounted = true;
+
+          const attachUserListeners = async () => {
+              try {
+                  const firestore = await initFirebase();
+                  if (!isMounted) return;
+
+                  // 1. Real-time Data Akun Sendiri (Otomatis masuk Dashboard saat di-ACC Admin & Saldo update instan!)
+                  unsubUser = firestore.collection('users').doc(String(user.id)).onSnapshot((doc) => {
+                      if (!doc.exists) return;
+                      const updated = { id: doc.id, ...doc.data() };
+                      setUser(updated);
+
+                      if (String(updated.status).toUpperCase() === 'ACTIVE') {
+                          setView(prev => {
+                              if (prev === 'waiting_approval' || prev === 'transfer') {
+                                  showToast('Selamat! Akun Anda telah diaktifkan oleh Admin!', 'success');
+                                  return 'dashboard';
+                              }
+                              return prev;
+                          });
+                      }
+                  });
+
+                  // 2. Real-time Downlines (Level 1)
+                  unsubDownlines = firestore.collection('users').onSnapshot((snap) => {
+                      const myRef = String(user.ref_code || '').toLowerCase();
+                      const list = snap.docs
+                          .map(doc => ({ id: doc.id, ...doc.data() }))
+                          .filter(u => String(u.parent_id || '').toLowerCase() === myRef)
+                          .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+                      setDownlines(list);
+                  });
+
+                  // 3. Real-time Riwayat Withdraw
+                  unsubWds = firestore.collection('withdrawals')
+                      .where('user_id', '==', String(user.id))
+                      .onSnapshot((snap) => {
+                          const list = snap.docs
+                              .map(doc => ({ id: doc.id, ...doc.data() }))
+                              .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+                          setWdHistory(list);
+                      });
+              } catch (e) {
+                  console.error("Realtime user sync error:", e);
+              }
+          };
+
+          attachUserListeners();
+
+          return () => {
+              isMounted = false;
+              if (typeof unsubUser === 'function') unsubUser();
+              if (typeof unsubDownlines === 'function') unsubDownlines();
+              if (typeof unsubWds === 'function') unsubWds();
+          };
+      }, [user?.id, firebaseReady]);
 
       const showToast = (message, type = 'success') => {
         setToast({ message, type });
@@ -208,7 +311,7 @@
         e.preventDefault();
         setLoading(true);
         try {
-          const data = await runGAS('getAllData');
+          const data = await runBackend('getAllData');
           const users = data.users || [];
           const foundUser = users.find(u => 
             String(u.username).toLowerCase() === String(loginForm.username).toLowerCase() && 
@@ -222,7 +325,6 @@
             
             if (String(foundUser.status).toUpperCase() === 'ACTIVE') {
               setView('dashboard');
-              setSyncTrigger(prev => prev + 1); 
             } else if (isTransferSubmitted) {
               setView('waiting_approval');
             } else {
@@ -243,7 +345,7 @@
         e.preventDefault();
         setLoading(true);
         try {
-          const data = await runGAS('getAllData');
+          const data = await runBackend('getAllData');
           const users = data.users || [];
           const isExist = users.find(u => String(u.username).toLowerCase() === String(registerForm.username).toLowerCase());
           
@@ -262,7 +364,7 @@
             transfer_amount: transferAmount, transfer_submitted: 'FALSE'
           };
 
-          const response = await runGAS('saveNewUser', newUser);
+          const response = await runBackend('saveNewUser', newUser);
           if(response && response.success) {
             setUser(newUser); setView('transfer'); 
           } else { showToast('Pendaftaran ditolak sistem.', 'error'); }
@@ -278,10 +380,10 @@
         e.preventDefault();
         setLoading(true);
         try {
-          const data = await runGAS('getAllData');
+          const data = await runBackend('getAllData');
           const foundUser = (data.users || []).find(u => String(u.username).toLowerCase() === String(resetForm.username).toLowerCase());
           if (foundUser) {
-            await runGAS('updateUser', foundUser.id, { password: resetForm.newPassword });
+            await runBackend('updateUser', foundUser.id, { password: resetForm.newPassword });
             showToast('Sandi direset! Silakan login.', 'success');
             setView('login'); setResetForm({ username: '', newPassword: '' });
           } else { showToast('Username tidak ditemukan.', 'error'); }
@@ -293,6 +395,8 @@
         setUser(null); setView('login');
         setLoginForm({ username: '', password: '' }); setShowPassword(false);
         setActiveTab('beranda');
+        setDownlines([]);
+        setWdHistory([]);
       };
 
       const handleWithdraw = async (e) => {
@@ -310,66 +414,67 @@
                   account_number: withdrawForm.account_number, account_name: withdrawForm.account_name, 
                   status: 'PENDING', created_at: new Date().toISOString().replace('T', ' ').substring(0, 16)
               };
-              setUser(prev => ({...prev, balance: prev.balance - wdAmount}));
-              await runGAS('saveNewWithdrawal', newWd);
-              await runGAS('updateUser', user.id, { balance: Number(user.balance) - wdAmount });
+              const newBalance = Number(user.balance) - wdAmount;
+              await runBackend('saveNewWithdrawal', newWd);
+              await runBackend('updateUser', user.id, { balance: newBalance });
               showToast('Penarikan berhasil diajukan!');
               setWithdrawForm({ amount: '', bank_name: '', account_number: '', account_name: '' });
-              setSyncTrigger(prev => prev + 1); 
-          } catch(err) { showToast('Gagal memproses penarikan', 'error'); fetchSyncData(); }
+          } catch(err) { showToast('Gagal memproses penarikan', 'error'); }
           setLoading(false);
       };
 
-      const Toast = () => {
-        if (!toast) return null;
-        return (
-          <div className={`fixed top-6 left-1/2 transform -translate-x-1/2 z-[100] px-6 py-3.5 rounded-full shadow-2xl flex items-center gap-3 text-white font-bold animate-fade-in max-w-[90%] whitespace-normal text-center leading-tight ${toast.type === 'error' ? 'bg-red-500' : 'bg-green-600'}`}>
-            <i className={`fas ${toast.type === 'error' ? 'fa-times-circle' : 'fa-check-circle'} text-lg shrink-0`}></i>
-            <span className="text-sm">{toast.message}</span>
-          </div>
-        );
+      // =======================================================================
+      // FUNGSI HELPER UI, FORMAT RUPIAH, LINK REFERRAL & TOAST
+      // =======================================================================
+      const formatRupiah = (angka) => {
+          const num = Number(angka) || 0;
+          return 'Rp ' + num.toLocaleString('id-ID');
       };
 
-      const formatRupiah = (angka) => 'Rp ' + Number(angka || 0).toLocaleString('id-ID');
-
-      // FUNGSI I-FRAME BYPASS (Agar tombol di Google Sites bisa buka Tab Baru)
       const openExternalLinkSafe = (url) => {
-        try {
-            const a = document.createElement('a');
-            a.href = url; a.target = '_blank'; a.rel = 'noopener noreferrer'; 
-            document.body.appendChild(a); a.click(); document.body.removeChild(a);
-            return;
-        } catch(e) {}
-        try { let win = window.open(url, '_blank', 'noopener,noreferrer'); if (win) return; } catch(e) {}
-        try { window.top.location.href = url; } catch (e) { showToast("Browser memblokir tautan.", "error"); }
+          if (!url) {
+              showToast('Link tidak tersedia.', 'error');
+              return;
+          }
+          const finalUrl = /^https?:\/\//i.test(url) ? url : 'https://' + url;
+          window.open(finalUrl, '_blank', 'noopener,noreferrer');
       };
 
-      // LOGIKA LINK REFERRAL OTOMATIS
-      const baseRawUrl = officialUrl || appUrl || window.location.origin;
-      const cleanUrl = baseRawUrl.split('?')[0]; 
-      const referralLink = `${cleanUrl}?ref=${user?.ref_code || 'ADMIN'}`;
-      
-      // PESAN WHATSAPP
-      const shareText = `🚀 *AYO BERBAGI* - Komunitas Berbagi & Pasif Income!\n\nDapatkan komisi berkali-lipat dengan sistem donasi pintar kami.\n\n✅ Pendaftaran Mudah\n✅ Komisi Transparan\n✅ Potensi Penghasilan Tanpa Batas\n\nDaftar sekarang melalui link resmi:\n${referralLink}\n\n⚠️ *PENTING:*\nPastikan Anda memasukkan Kode Referral di bawah ini saat mengisi formulir pendaftaran (jika diminta):\n*${user?.ref_code || 'ADMIN'}*`;
+      const baseReferralUrl = (officialUrl && officialUrl.trim() !== '')
+          ? officialUrl.trim().replace(/\/$/, '')
+          : (appUrl || '');
+
+      const referralLink = user?.ref_code
+          ? `${baseReferralUrl}?ref=${encodeURIComponent(user.ref_code)}`
+          : baseReferralUrl;
+
+      const shareText = `🚀 Gabung bersama saya di Komunitas AYO BERBAGI! Daftar sekarang melalui link resmi ini:\n${referralLink}`;
 
       const handleCopyLinkOnly = () => {
-        try {
-          const textToCopy = `Link Daftar: ${referralLink}\nKode Referral: ${user?.ref_code || 'ADMIN'}`;
-          const textArea = document.createElement("textarea"); textArea.value = textToCopy;
-          document.body.appendChild(textArea); textArea.select(); document.execCommand('copy'); textArea.remove();
-          showToast('Link & Kode berhasil disalin!', 'success');
-        } catch (err) { showToast('Gagal menyalin link.', 'error'); }
+          try {
+              const tempInput = document.createElement('textarea');
+              tempInput.value = referralLink;
+              tempInput.style.position = 'fixed';
+              tempInput.style.opacity = '0';
+              document.body.appendChild(tempInput);
+              tempInput.select();
+              document.execCommand('copy');
+              document.body.removeChild(tempInput);
+              showToast('Link referral berhasil disalin!', 'success');
+          } catch (err) {
+              showToast('Gagal menyalin link. Silakan salin manual.', 'error');
+          }
       };
 
-      // Tampilkan indikator loading saat pertama kali memuat setting
-      if (!initialCheckDone && loading) {
+      const Toast = () => {
+          if (!toast) return null;
           return (
-              <div className="flex justify-center items-center min-h-screen bg-slate-50 flex-col">
-                  <i className="fas fa-circle-notch fa-spin text-4xl text-green-600 mb-4"></i>
-                  <p className="text-slate-500 font-bold animate-pulse">Menghubungkan ke Server...</p>
+              <div className={`fixed top-4 left-1/2 transform -translate-x-1/2 z-[100] px-5 py-3 rounded-2xl shadow-xl text-xs font-bold flex items-center gap-2.5 max-w-[90vw] animate-fade-in ${toast.type === 'error' ? 'bg-red-600 text-white' : 'bg-slate-900 text-white'}`}>
+                  <i className={`fas ${toast.type === 'error' ? 'fa-exclamation-circle' : 'fa-check-circle'} text-sm`}></i>
+                  <span>{toast.message}</span>
               </div>
-          )
-      }
+          );
+      };
 
       if (view === 'login' || view === 'register' || view === 'reset_password') {
         return (
@@ -377,9 +482,9 @@
             <Toast />
             <div className="w-full max-w-md bg-white p-8 rounded-[2rem] shadow-[0_10px_40px_rgba(0,0,0,0.04)] border border-slate-100 relative">
               
-              {!supabase && (
+              {initialCheckDone && !firebaseReady && (
                  <div className="absolute -top-12 left-0 right-0 bg-red-100 text-red-600 text-[10px] text-center p-2 rounded-lg font-bold border border-red-200">
-                    <i className="fas fa-exclamation-triangle mr-1"></i> Database Terblokir (AdBlock / Private Mode)
+                    <i className="fas fa-exclamation-triangle mr-1"></i> Firebase Belum Terhubung (/api/firebase-config)
                  </div>
               )}
 
@@ -554,7 +659,7 @@
                     onClick={async (e) => {
                       e.preventDefault(); setLoading(true);
                       try {
-                        const updateRes = await runGAS('updateUser', user.id, { transfer_submitted: 'TRUE' });
+                        const updateRes = await runBackend('updateUser', user.id, { transfer_submitted: 'TRUE' });
                         if(updateRes && updateRes.success) {
                             showToast('Berhasil dikonfirmasi!', 'success');
                             setView('waiting_approval'); 
